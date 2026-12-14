@@ -97,7 +97,7 @@ cmake -B build -S . -DBUILD_BENCHMARKS=ON
 cmake --build build --target benchmark
 
 # Run the benchmarks
-./build/benchmark
+./build/tabulated-function_benchmark
 ```
 
 ---
