@@ -3,13 +3,14 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <format>
 #include <fstream>
 #include <iterator>
 #include <limits>
 #include <numbers>
-#include <numeric>
+#include <queue>
 #include <ranges>
 #include <stdexcept>
 #include <string>
@@ -88,6 +89,9 @@ public:
     uint32_t nextIndex{1};
 
     [[nodiscard]] static inline size_t branchless_lower_bound(const double* arr, size_t n, double target) noexcept {
+        if (n == 0) [[unlikely]] {
+            return 0;
+        }
         const double* base = arr;
         while (n > 1) {
             const size_t half = n >> 1;
@@ -95,6 +99,19 @@ public:
             n -= half;
         }
         return static_cast<size_t>(base - arr) + (*base < target ? 1 : 0);
+    }
+
+    uint32_t allocIndex() noexcept {
+        if (nextIndex == 0) [[unlikely]] {
+            NormaliseIndices();
+            if (nextIndex == 0) {
+                for (size_t i = 0; i < indices.size(); ++i) {
+                    indices[i] = static_cast<uint32_t>(i + 1);
+                }
+                nextIndex = static_cast<uint32_t>(indices.size()) + 1;
+            }
+        }
+        return nextIndex++;
     }
 
     TabulatedFunction() = default;
@@ -128,76 +145,89 @@ public:
         }
     }
 
-    [[nodiscard]] double _interpolate(double xi, int left, int right, Trapolation trap) const {
+    [[nodiscard]] double _interpolate(double xi, ptrdiff_t left, ptrdiff_t right, Trapolation trap) const {
+        const ptrdiff_t n = static_cast<ptrdiff_t>(X.size());
+        if (n == 0) [[unlikely]] {
+            return std::numeric_limits<double>::quiet_NaN();
+        }
+        if (right < 0) {
+            right = 0;
+        } else if (right >= n) {
+            right = n - 1;
+        }
+
         switch (trap) {
         case Trapolation::Linear: {
-            if (left < 0) left = 0;
-            if (left == right || left < 0 || left >= static_cast<int>(X.size())) {
-                return Y[right];
+            if (left == right || left < 0 || left >= n) {
+                return Y[static_cast<size_t>(right)];
             }
             if (Order == 0) {
-                return Y[left];
+                return Y[static_cast<size_t>(left)];
             }
-            const double dx = X[right] - X[left];
+            const double dx = X[static_cast<size_t>(right)] - X[static_cast<size_t>(left)];
             if (dx == 0.0) {
-                return Y[left];
+                return Y[static_cast<size_t>(left)];
             }
-            const double dy = Y[right] - Y[left];
-            return Y[left] + dy * (xi - X[left]) / dx;
+            const double dy = Y[static_cast<size_t>(right)] - Y[static_cast<size_t>(left)];
+            return Y[static_cast<size_t>(left)] + dy * (xi - X[static_cast<size_t>(left)]) / dx;
         }
         case Trapolation::Opposite: {
-            if (left == right || left < 0 || left >= static_cast<int>(X.size())) {
-                return GetYmin() + GetYmax() - Y[right];
+            // Step function returning the farther endpoint's Y value (and reflecting
+            // across [ymin, ymax] when extrapolating).
+            if (left == right || left < 0 || left >= n) {
+                return (GetYmin() - Y[static_cast<size_t>(right)]) + GetYmax();
             }
-            const double midpoint = (X[left] + X[right]) * 0.5;
-            if (xi <= midpoint) {
-                return Y[right];
+            const double mid = std::midpoint(X[static_cast<size_t>(left)], X[static_cast<size_t>(right)]);
+            if (xi <= mid) {
+                return Y[static_cast<size_t>(right)];
             }
-            return Y[left];
+            return Y[static_cast<size_t>(left)];
         }
         case Trapolation::Shift: {
-            if (left < 0 || left >= static_cast<int>(X.size())) {
-                return Y[right];
+            if (left == right || left < 0 || left >= n) {
+                return Y[static_cast<size_t>(right)];
             }
-            return (Y[left] + Y[right]) * 0.5;
+            return std::midpoint(Y[static_cast<size_t>(left)], Y[static_cast<size_t>(right)]);
         }
         case Trapolation::MinMax: {
-            if (left < 0) left = 0;
-            if (right >= static_cast<int>(X.size())) right = static_cast<int>(X.size()) - 1;
+            if (left < 0) {
+                left = 0;
+            } else if (left >= n) {
+                left = n - 1;
+            }
             if (changed) update_spline();
 
-            std::array<double, 2> v{0.0, 0.0};
-            v[0] += std::abs(iymin - Y[left]);
-            v[0] += std::abs(iymin - Y[right]);
-            v[1] += std::abs(iymax - Y[left]);
-            v[1] += std::abs(iymax - Y[right]);
+            const double yL = Y[static_cast<size_t>(left)];
+            const double yR = Y[static_cast<size_t>(right)];
+            const double dMin = std::abs(iymin - yL) + std::abs(iymin - yR);
+            const double dMax = std::abs(iymax - yL) + std::abs(iymax - yR);
 
-            const double avg = (Y[left] + Y[right]) * 0.5;
-            if (v[0] > v[1]) {
-                return (iymin + avg) * 0.5;
+            const double avg = std::midpoint(yL, yR);
+            if (dMin > dMax) {
+                return std::midpoint(iymin, avg);
             }
-            return (iymax + avg) * 0.5;
+            return std::midpoint(iymax, avg);
         }
         case Trapolation::Nearest: {
-            if (left == right || left < 0 || left >= static_cast<int>(X.size())) {
-                return Y[right];
+            if (left == right || left < 0 || left >= n) {
+                return Y[static_cast<size_t>(right)];
             }
-            if (std::abs(xi - X[left]) < std::abs(xi - X[right])) {
-                return Y[left];
+            if (std::abs(xi - X[static_cast<size_t>(left)]) < std::abs(xi - X[static_cast<size_t>(right)])) {
+                return Y[static_cast<size_t>(left)];
             }
-            return Y[right];
+            return Y[static_cast<size_t>(right)];
         }
         case Trapolation::Cosine: {
-            if (left == right || left < 0 || left >= static_cast<int>(X.size())) {
-                return Y[right];
+            if (left == right || left < 0 || left >= n) {
+                return Y[static_cast<size_t>(right)];
             }
-            const double dx = X[right] - X[left];
+            const double dx = X[static_cast<size_t>(right)] - X[static_cast<size_t>(left)];
             if (dx == 0.0) {
-                return Y[left];
+                return Y[static_cast<size_t>(left)];
             }
-            const double mu = (xi - X[left]) / dx;
+            const double mu = (xi - X[static_cast<size_t>(left)]) / dx;
             const double mu2 = (1.0 - std::cos(mu * std::numbers::pi)) / 2.0;
-            return Y[left] * (1.0 - mu2) + Y[right] * mu2;
+            return Y[static_cast<size_t>(left)] * (1.0 - mu2) + Y[static_cast<size_t>(right)] * mu2;
         }
         }
         throw std::runtime_error("unhandled trapolation type");
@@ -205,7 +235,7 @@ public:
 
     [[nodiscard]] double F(double xi) const {
         const size_t l = X.size();
-        if (l == 0) [[unlikely]] {
+        if (l == 0 || std::isnan(xi)) [[unlikely]] {
             return std::numeric_limits<double>::quiet_NaN();
         }
         const size_t k = branchless_lower_bound(X.data(), l, xi);
@@ -213,28 +243,28 @@ public:
             return Y[k];
         }
 
-        const int left = (k == 0) ? 0 : static_cast<int>(k) - 1;
-        const int right = (k >= l) ? static_cast<int>(l) - 1 : static_cast<int>(k);
+        const ptrdiff_t left = (k == 0) ? 0 : static_cast<ptrdiff_t>(k) - 1;
+        const ptrdiff_t right = (k >= l) ? static_cast<ptrdiff_t>(l) - 1 : static_cast<ptrdiff_t>(k);
 
         return _interpolate(xi, left, right, trapolation);
     }
 
     [[nodiscard]] double Trapolate(double xi, Trapolation customTrapolation) const {
         const size_t l = X.size();
-        if (l == 0) [[unlikely]] {
+        if (l == 0 || std::isnan(xi)) [[unlikely]] {
             return std::numeric_limits<double>::quiet_NaN();
         }
         const size_t k = branchless_lower_bound(X.data(), l, xi);
         const bool found = (k < l && X[k] == xi);
 
-        int left = 0;
-        int right = 0;
+        ptrdiff_t left = 0;
+        ptrdiff_t right = 0;
         if (found) {
-            right = (k == l - 1) ? static_cast<int>(k) : static_cast<int>(k) + 1;
-            left = (k == 0) ? static_cast<int>(k) : static_cast<int>(k) - 1;
+            right = (k == l - 1) ? static_cast<ptrdiff_t>(k) : static_cast<ptrdiff_t>(k) + 1;
+            left = (k == 0) ? static_cast<ptrdiff_t>(k) : static_cast<ptrdiff_t>(k) - 1;
         } else {
-            right = (k >= l) ? static_cast<int>(l) - 1 : static_cast<int>(k);
-            left = (k == 0) ? 0 : static_cast<int>(k) - 1;
+            right = (k >= l) ? static_cast<ptrdiff_t>(l) - 1 : static_cast<ptrdiff_t>(k);
+            left = (k == 0) ? 0 : static_cast<ptrdiff_t>(k) - 1;
         }
 
         return _interpolate(xi, left, right, customTrapolation);
@@ -242,20 +272,23 @@ public:
 
     void SetOrder(int new_value) noexcept {
         Order = new_value;
-        changed = true;
     }
 
     void SetTrapolation(Trapolation new_value) noexcept {
         trapolation = new_value;
-        changed = true;
     }
 
-    void SetSize(size_t new_size) noexcept {
+    void SetSize(size_t new_size) {
         Size = new_size;
-        changed = true;
+        if (Size > 0 && X.size() > Size) {
+            enforceSizeLimit();
+        }
     }
 
     double AddPoint(double Xn, double Yn, uint32_t ep = 0) {
+        if (std::isnan(Xn)) [[unlikely]] {
+            return std::numeric_limits<double>::quiet_NaN();
+        }
         changed = true;
         const size_t n = X.size();
 
@@ -263,7 +296,7 @@ public:
             X.push_back(Xn);
             Y.push_back(Yn);
             epoch.push_back(ep);
-            indices.push_back(nextIndex++);
+            indices.push_back(allocIndex());
             enforceSizeLimit();
             return Yn;
         }
@@ -272,7 +305,7 @@ public:
             epoch[n - 1] = ep;
             const double old = Y[n - 1];
             Y[n - 1] = Yn;
-            indices[n - 1] = nextIndex++;
+            indices[n - 1] = allocIndex();
             return old;
         }
 
@@ -280,7 +313,7 @@ public:
             X.insert(X.begin(), Xn);
             Y.insert(Y.begin(), Yn);
             epoch.insert(epoch.begin(), ep);
-            indices.insert(indices.begin(), nextIndex++);
+            indices.insert(indices.begin(), allocIndex());
             enforceSizeLimit();
             return Yn;
         }
@@ -290,23 +323,30 @@ public:
             epoch[idx] = ep;
             const double old = Y[idx];
             Y[idx] = Yn;
-            indices[idx] = nextIndex++;
+            indices[idx] = allocIndex();
             return old;
         }
 
-        X.insert(X.begin() + idx, Xn);
-        Y.insert(Y.begin() + idx, Yn);
-        epoch.insert(epoch.begin() + idx, ep);
-        indices.insert(indices.begin() + idx, nextIndex++);
+        const auto offset = static_cast<ptrdiff_t>(idx);
+        X.insert(X.begin() + offset, Xn);
+        Y.insert(Y.begin() + offset, Yn);
+        epoch.insert(epoch.begin() + offset, ep);
+        indices.insert(indices.begin() + offset, allocIndex());
         enforceSizeLimit();
         return Yn;
     }
 
     void enforceSizeLimit() {
-        while (Size > 0 && X.size() > Size && X.size() >= 2) {
+        const size_t n = X.size();
+        if (Size == 0 || n <= Size || n < 2) {
+            return;
+        }
+
+        // Fast-path: single merge (common during streaming AddPoint)
+        if (n - Size == 1) {
             size_t minIdx = 0;
             double minDist = X[1] - X[0];
-            for (size_t i = 1; i + 1 < X.size(); ++i) {
+            for (size_t i = 1; i + 1 < n; ++i) {
                 const double dist = X[i + 1] - X[i];
                 if (dist < minDist) {
                     minDist = dist;
@@ -314,22 +354,100 @@ public:
                 }
             }
 
-            const double mergedX = (X[minIdx] + X[minIdx + 1]) * 0.5;
-            const double mergedY = (Y[minIdx] + Y[minIdx + 1]) * 0.5;
-            const uint32_t mergedEpoch = std::max(epoch[minIdx], epoch[minIdx + 1]);
+            X[minIdx] = std::midpoint(X[minIdx], X[minIdx + 1]);
+            Y[minIdx] = std::midpoint(Y[minIdx], Y[minIdx + 1]);
+            epoch[minIdx] = std::max(epoch[minIdx], epoch[minIdx + 1]);
+            indices[minIdx] = allocIndex();
 
-            X[minIdx] = mergedX;
-            Y[minIdx] = mergedY;
-            epoch[minIdx] = mergedEpoch;
-            indices[minIdx] = nextIndex++;
-
-            X.erase(X.begin() + minIdx + 1);
-            Y.erase(Y.begin() + minIdx + 1);
-            epoch.erase(epoch.begin() + minIdx + 1);
-            indices.erase(indices.begin() + minIdx + 1);
+            const auto delPos = static_cast<ptrdiff_t>(minIdx + 1);
+            X.erase(X.begin() + delPos);
+            Y.erase(Y.begin() + delPos);
+            epoch.erase(epoch.begin() + delPos);
+            indices.erase(indices.begin() + delPos);
 
             changed = true;
+            return;
         }
+
+        // Bulk reduction: O(N + k log N) using min-heap + doubly-linked indices
+        struct GapItem {
+            double dist;
+            size_t left;
+            size_t right;
+            uint32_t verL;
+            uint32_t verR;
+            bool operator>(const GapItem& other) const noexcept {
+                if (dist != other.dist) return dist > other.dist;
+                return left > other.left;
+            }
+        };
+
+        constexpr size_t kInvalid = std::numeric_limits<size_t>::max();
+        std::vector<size_t> prev(n, kInvalid);
+        std::vector<size_t> next(n, kInvalid);
+        std::vector<uint8_t> alive(n, 1);
+        std::vector<uint32_t> ver(n, 0);
+
+        std::vector<GapItem> heapStorage;
+        heapStorage.reserve(n - 1);
+        for (size_t i = 0; i < n; ++i) {
+            if (i > 0) prev[i] = i - 1;
+            if (i + 1 < n) {
+                next[i] = i + 1;
+                heapStorage.push_back({X[i + 1] - X[i], i, i + 1, 0, 0});
+            }
+        }
+        std::priority_queue<GapItem, std::vector<GapItem>, std::greater<GapItem>> pq(
+            std::greater<GapItem>{}, std::move(heapStorage));
+
+        size_t remaining = n;
+        while (remaining > Size && remaining >= 2 && !pq.empty()) {
+            const GapItem item = pq.top();
+            pq.pop();
+            const size_t l = item.left;
+            const size_t r = item.right;
+            if (!alive[l] || !alive[r] || next[l] != r || prev[r] != l ||
+                ver[l] != item.verL || ver[r] != item.verR) {
+                continue;
+            }
+
+            X[l] = std::midpoint(X[l], X[r]);
+            Y[l] = std::midpoint(Y[l], Y[r]);
+            epoch[l] = std::max(epoch[l], epoch[r]);
+            indices[l] = allocIndex();
+            alive[r] = 0;
+            ver[l]++;
+            ver[r]++;
+
+            const size_t nr = next[r];
+            next[l] = nr;
+            if (nr != kInvalid) {
+                prev[nr] = l;
+                pq.push({X[nr] - X[l], l, nr, ver[l], ver[nr]});
+            }
+            if (const size_t pl = prev[l]; pl != kInvalid) {
+                pq.push({X[l] - X[pl], pl, l, ver[pl], ver[l]});
+            }
+            remaining--;
+        }
+
+        size_t w = 0;
+        for (size_t i = 0; i < n; ++i) {
+            if (alive[i]) {
+                if (w != i) {
+                    X[w] = X[i];
+                    Y[w] = Y[i];
+                    epoch[w] = epoch[i];
+                    indices[w] = indices[i];
+                }
+                w++;
+            }
+        }
+        X.resize(w);
+        Y.resize(w);
+        epoch.resize(w);
+        indices.resize(w);
+        changed = true;
     }
 
     void Reserve(size_t cap) {
@@ -339,7 +457,7 @@ public:
         indices.reserve(cap);
     }
 
-    void LoadConstant(double new_Y, double new_xmin, double new_xmax) noexcept {
+    void LoadConstant(double new_Y, double new_xmin, double new_xmax) {
         ixmin = new_xmin;
         ixmax = new_xmax;
         iymin = new_Y;
@@ -347,8 +465,8 @@ public:
         X = {ixmin};
         Y = {iymin};
         epoch = {0};
-        indices = {nextIndex++};
-        istep = ixmax - ixmin;
+        indices = {allocIndex()};
+        istep = std::max(0.0, ixmax - ixmin);
         changed = false;
     }
 
@@ -356,9 +474,8 @@ public:
         if (changed) update_spline();
         const double ym = std::max(std::abs(iymin), std::abs(iymax));
         if (ym > 0.0) {
-            const double inv_ym = 1.0 / ym;
             for (auto& y : Y) {
-                y *= inv_ym;
+                y /= ym;
             }
             changed = true;
         }
@@ -372,6 +489,15 @@ public:
         const auto [min_it, max_it] = std::ranges::minmax_element(indices);
         const uint32_t minIndex = *min_it;
         const uint32_t maxIndex = *max_it;
+
+        // Guard against uint32_t overflow in maxIndex - minIndex + 2.
+        if (maxIndex - minIndex >= std::numeric_limits<uint32_t>::max() - 1) {
+            for (size_t i = 0; i < indices.size(); ++i) {
+                indices[i] = static_cast<uint32_t>(i + 1);
+            }
+            nextIndex = static_cast<uint32_t>(indices.size()) + 1;
+            return {1, static_cast<uint32_t>(indices.size())};
+        }
 
         for (auto& idx : indices) {
             idx = idx - minIndex + 1;
@@ -400,44 +526,64 @@ public:
         if (changed) update_spline();
         if (by.changed) by.update_spline();
 
-        if (X.empty()) return;
-        if (by.X.empty()) {
+        const size_t nf = X.size();
+        const size_t nb = by.X.size();
+        if (nf == 0) return;
+        if (nb == 0) {
             Clear();
             return;
         }
 
-        std::vector<double> sortedX;
-        sortedX.reserve(X.size() + by.X.size());
+        // Single-pass O(N + M) two-pointer merge with inline O(1) evaluation.
+        const size_t capGuess = nf + nb;
+        std::vector<double> newX;
+        std::vector<double> newY;
+        std::vector<uint32_t> newEpoch;
+        std::vector<uint32_t> newIndices;
+        newX.reserve(capGuess);
+        newY.reserve(capGuess);
+        newEpoch.reserve(capGuess);
+        newIndices.reserve(capGuess);
+
         size_t i = 0, j = 0;
-        while (i < X.size() && j < by.X.size()) {
-            if (X[i] < by.X[j]) {
-                sortedX.push_back(X[i++]);
-            } else if (X[i] > by.X[j]) {
-                sortedX.push_back(by.X[j++]);
+        while (i < nf || j < nb) {
+            double x = 0.0;
+            double yf = 0.0;
+            double yb = 0.0;
+            if (i < nf && (j >= nb || X[i] < by.X[j])) {
+                x = X[i];
+                yf = Y[i];
+                const ptrdiff_t bLeft = (j == 0) ? 0 : static_cast<ptrdiff_t>(j) - 1;
+                const ptrdiff_t bRight = (j >= nb) ? static_cast<ptrdiff_t>(nb) - 1 : static_cast<ptrdiff_t>(j);
+                yb = by._interpolate(x, bLeft, bRight, by.trapolation);
+                i++;
+            } else if (j < nb && (i >= nf || by.X[j] < X[i])) {
+                x = by.X[j];
+                yb = by.Y[j];
+                const ptrdiff_t fLeft = (i == 0) ? 0 : static_cast<ptrdiff_t>(i) - 1;
+                const ptrdiff_t fRight = (i >= nf) ? static_cast<ptrdiff_t>(nf) - 1 : static_cast<ptrdiff_t>(i);
+                yf = _interpolate(x, fLeft, fRight, trapolation);
+                j++;
             } else {
-                sortedX.push_back(X[i++]);
+                x = X[i];
+                yf = Y[i];
+                yb = by.Y[j];
+                i++;
                 j++;
             }
-        }
-        sortedX.insert(sortedX.end(), X.begin() + i, X.end());
-        sortedX.insert(sortedX.end(), by.X.begin() + j, by.X.end());
 
-        const size_t k = sortedX.size();
-        std::vector<double> newY(k);
-        std::vector<uint32_t> newEpoch(k, 0);
-        std::vector<uint32_t> newIndices(k);
-
-        for (size_t idx = 0; idx < k; ++idx) {
-            const double x = sortedX[idx];
-            newY[idx] = F(x) * by.F(x);
-            newIndices[idx] = nextIndex++;
+            newX.push_back(x);
+            newY.push_back(yf * yb);
+            newEpoch.push_back(0);
+            newIndices.push_back(allocIndex());
         }
 
-        X = std::move(sortedX);
+        X = std::move(newX);
         Y = std::move(newY);
         epoch = std::move(newEpoch);
         indices = std::move(newIndices);
         changed = true;
+        enforceSizeLimit();
     }
 
     void MultiplyByScalar(double by) noexcept {
@@ -448,6 +594,9 @@ public:
     }
 
     void Assign(const TabulatedFunction& s) {
+        if (this == &s) {
+            return;
+        }
         ixmin = s.ixmin;
         ixmax = s.ixmax;
         iymin = s.iymin;
@@ -457,18 +606,26 @@ public:
         trapolation = s.trapolation;
         Size = s.Size;
         nextIndex = s.nextIndex;
+        changed = s.changed;
 
-        X.assign(s.X.begin(), s.X.end());
-        Y.assign(s.Y.begin(), s.Y.end());
-        epoch.assign(s.epoch.begin(), s.epoch.end());
-        indices.assign(s.indices.begin(), s.indices.end());
-        changed = true;
+        X = s.X;
+        Y = s.Y;
+        epoch = s.epoch;
+        indices = s.indices;
     }
 
     void Merge(const TabulatedFunction& m) {
         if (m.X.empty()) return;
         if (X.empty()) {
-            Assign(m);
+            X = m.X;
+            Y = m.Y;
+            epoch = m.epoch;
+            indices.resize(m.X.size());
+            for (auto& idx : indices) {
+                idx = allocIndex();
+            }
+            changed = true;
+            enforceSizeLimit();
             return;
         }
 
@@ -490,37 +647,37 @@ public:
                 newEpoch.push_back(epoch[i]);
                 newIndices.push_back(indices[i]);
                 i++;
-            } else if (X[i] > m.X[j]) {
-                newX.push_back(m.X[j]);
-                newY.push_back(m.Y[j]);
-                newEpoch.push_back(m.epoch[j]);
-                newIndices.push_back(m.indices[j]);
-                j++;
             } else {
                 newX.push_back(m.X[j]);
                 newY.push_back(m.Y[j]);
                 newEpoch.push_back(m.epoch[j]);
-                newIndices.push_back(m.indices[j]);
-                i++;
+                newIndices.push_back(allocIndex());
+                if (X[i] == m.X[j]) {
+                    i++;
+                }
                 j++;
             }
         }
-        newX.insert(newX.end(), X.begin() + i, X.end());
-        newY.insert(newY.end(), Y.begin() + i, Y.end());
-        newEpoch.insert(newEpoch.end(), epoch.begin() + i, epoch.end());
-        newIndices.insert(newIndices.end(), indices.begin() + i, indices.end());
+        const auto offI = static_cast<ptrdiff_t>(i);
+        newX.insert(newX.end(), X.begin() + offI, X.end());
+        newY.insert(newY.end(), Y.begin() + offI, Y.end());
+        newEpoch.insert(newEpoch.end(), epoch.begin() + offI, epoch.end());
+        newIndices.insert(newIndices.end(), indices.begin() + offI, indices.end());
 
-        newX.insert(newX.end(), m.X.begin() + j, m.X.end());
-        newY.insert(newY.end(), m.Y.begin() + j, m.Y.end());
-        newEpoch.insert(newEpoch.end(), m.epoch.begin() + j, m.epoch.end());
-        newIndices.insert(newIndices.end(), m.indices.begin() + j, m.indices.end());
+        const auto offJ = static_cast<ptrdiff_t>(j);
+        newX.insert(newX.end(), m.X.begin() + offJ, m.X.end());
+        newY.insert(newY.end(), m.Y.begin() + offJ, m.Y.end());
+        newEpoch.insert(newEpoch.end(), m.epoch.begin() + offJ, m.epoch.end());
+        for (; j < m.X.size(); ++j) {
+            newIndices.push_back(allocIndex());
+        }
 
         X = std::move(newX);
         Y = std::move(newY);
         epoch = std::move(newEpoch);
         indices = std::move(newIndices);
-        nextIndex = std::max(nextIndex, m.nextIndex);
         changed = true;
+        enforceSizeLimit();
     }
 
     [[nodiscard]] double Integrate() const noexcept {
@@ -536,12 +693,10 @@ public:
                 sum += h1 * (Y[i] + Y[i + 1]) * 0.5 + h2 * (Y[i + 1] + Y[i + 2]) * 0.5;
                 continue;
             }
-            const double inv_h1 = 1.0 / h1;
-            const double inv_h2 = 1.0 / h2;
             const double h1_plus_h2 = h1 + h2;
-            const double term1 = (2.0 - h2 * inv_h1) * Y[i];
-            const double term2 = (h1_plus_h2 * h1_plus_h2 * (inv_h1 * inv_h2)) * Y[i + 1];
-            const double term3 = (2.0 - h1 * inv_h2) * Y[i + 2];
+            const double term1 = (2.0 - h2 / h1) * Y[i];
+            const double term2 = ((h1_plus_h2 / h1) * (h1_plus_h2 / h2)) * Y[i + 1];
+            const double term3 = (2.0 - h1 / h2) * Y[i + 2];
             sum += h1_plus_h2 * inv6 * (term1 + term2 + term3);
         }
         if (i + 1 < n) {
@@ -587,12 +742,12 @@ public:
 
         for (size_t i = 0; i < numPoints - 1; ++i) {
             const double x1 = X[i], x2 = X[i + 1];
-            const double midX = (x1 + x2) * 0.5;
+            const double midX = std::midpoint(x1, x2);
 
             newX.push_back(midX);
-            newY.push_back(_interpolate(midX, static_cast<int>(i), static_cast<int>(i + 1), trapolation));
-            newEpoch.push_back(epoch[i + 1]);
-            newIndices.push_back(nextIndex++);
+            newY.push_back(_interpolate(midX, static_cast<ptrdiff_t>(i), static_cast<ptrdiff_t>(i + 1), trapolation));
+            newEpoch.push_back(std::max(epoch[i], epoch[i + 1]));
+            newIndices.push_back(allocIndex());
 
             newX.push_back(x2);
             newY.push_back(Y[i + 1]);
@@ -605,6 +760,7 @@ public:
         epoch = std::move(newEpoch);
         indices = std::move(newIndices);
         changed = true;
+        enforceSizeLimit();
     }
 
     void Derivative() noexcept {
@@ -616,13 +772,19 @@ public:
             return;
         }
         if (n == 2) {
-            const double slope = (Y[1] - Y[0]) / (X[1] - X[0]);
+            const double dx = X[1] - X[0];
+            const double slope = (dx != 0.0) ? ((Y[1] - Y[0]) / dx) : 0.0;
             Y[0] = slope;
             Y[1] = slope;
         } else {
             const double h0 = X[1] - X[0];
             const double h1 = X[2] - X[1];
-            const double d0 = -Y[0] * (2 * h0 + h1) / (h0 * (h0 + h1)) + Y[1] * (h0 + h1) / (h0 * h1) - Y[2] * h0 / (h1 * (h0 + h1));
+            double d0 = 0.0;
+            if (h0 != 0.0 && h1 != 0.0 && (h0 + h1) != 0.0) {
+                d0 = -Y[0] * (2 * h0 + h1) / (h0 * (h0 + h1)) + Y[1] * (h0 + h1) / (h0 * h1) - Y[2] * h0 / (h1 * (h0 + h1));
+            } else if (h0 != 0.0) {
+                d0 = (Y[1] - Y[0]) / h0;
+            }
 
             const double y_last3 = Y[n - 3];
             const double y_last2 = Y[n - 2];
@@ -636,7 +798,14 @@ public:
             for (size_t i = 1; i < n - 1; ++i) {
                 const double hNext = X[i + 1] - X[i];
                 const double yNext = Y[i + 1];
-                const double di = -yPrev * hNext / (hPrev * (hPrev + hNext)) + yCurr * (hNext - hPrev) / (hPrev * hNext) + yNext * hPrev / (hNext * (hPrev + hNext));
+                double di = 0.0;
+                if (hPrev != 0.0 && hNext != 0.0 && (hPrev + hNext) != 0.0) {
+                    di = -yPrev * hNext / (hPrev * (hPrev + hNext)) + yCurr * (hNext - hPrev) / (hPrev * hNext) + yNext * hPrev / (hNext * (hPrev + hNext));
+                } else if (hNext != 0.0) {
+                    di = (yNext - yCurr) / hNext;
+                } else if (hPrev != 0.0) {
+                    di = (yCurr - yPrev) / hPrev;
+                }
                 Y[i - 1] = prevD;
                 prevD = di;
                 yPrev = yCurr;
@@ -646,7 +815,12 @@ public:
 
             const double hPenult = X[n - 2] - X[n - 3];
             const double hLast = X[n - 1] - X[n - 2];
-            const double dLast = y_last3 * hLast / (hPenult * (hPenult + hLast)) - y_last2 * (hPenult + hLast) / (hPenult * hLast) + y_last1 * (hPenult + 2 * hLast) / (hLast * (hPenult + hLast));
+            double dLast = 0.0;
+            if (hPenult != 0.0 && hLast != 0.0 && (hPenult + hLast) != 0.0) {
+                dLast = y_last3 * hLast / (hPenult * (hPenult + hLast)) - y_last2 * (hPenult + hLast) / (hPenult * hLast) + y_last1 * (hPenult + 2 * hLast) / (hLast * (hPenult + hLast));
+            } else if (hLast != 0.0) {
+                dLast = (y_last1 - y_last2) / hLast;
+            }
             Y[n - 2] = prevD;
             Y[n - 1] = dLast;
         }
@@ -655,7 +829,12 @@ public:
 
     void Integral() noexcept {
         const size_t n = X.size();
-        if (n < 2) return;
+        if (n == 0) return;
+        if (n == 1) {
+            Y[0] = 0.0;
+            changed = true;
+            return;
+        }
         double prevY = Y[0];
         Y[0] = 0.0;
         for (size_t i = 1; i < n; ++i) {
@@ -668,6 +847,7 @@ public:
     }
 
     [[nodiscard]] bool canInsertPoint(double x) const noexcept {
+        if (std::isnan(x)) return false;
         if (changed) update_spline();
         if (X.empty()) return true;
         const size_t k = branchless_lower_bound(X.data(), X.size(), x);
@@ -692,80 +872,66 @@ public:
         const double v2X = ixmax + istep, v2Y = iymax;
         const uint32_t v2Epoch = epoch.back();
 
-        double midY = (iymin + iymax) * 0.5;
-        std::vector<int> indices_list;
-        std::vector<int> andices_list;
-        for (int step = 0; step < n; ++step) {
+        double midY = std::midpoint(iymin, iymax);
+        std::vector<size_t> group;
+
+        auto getX = [&](size_t i) -> double {
+            if (i == 0) return v1X;
+            if (i <= X.size()) return X[i - 1];
+            return v2X;
+        };
+        auto getY = [&](size_t i) -> double {
+            if (i == 0) return v1Y;
+            if (i <= Y.size()) return Y[i - 1];
+            return v2Y;
+        };
+        auto getEpoch = [&](size_t i) -> uint32_t {
+            if (i == 0) return v1Epoch;
+            if (i <= epoch.size()) return epoch[i - 1];
+            return v2Epoch;
+        };
+
+        auto tryInsertFromGroup = [&](bool above) -> bool {
             if (changed) {
                 update_spline();
-                midY = (iymin + iymax) / 2.0;
+                midY = std::midpoint(iymin, iymax);
             }
+            group.clear();
+            const size_t total = X.size() + 2;
+            for (size_t i = 0; i < total; ++i) {
+                if ((getY(i) > midY) == above) {
+                    group.push_back(i);
+                }
+            }
+            if (group.size() <= 1) return false;
+
+            double maxDist = -1.0;
+            ptrdiff_t bestIdx = -1;
+            for (size_t j = 0; j + 1 < group.size(); ++j) {
+                const double dist = getX(group[j + 1]) - getX(group[j]);
+                if (dist > maxDist) {
+                    maxDist = dist;
+                    bestIdx = static_cast<ptrdiff_t>(j);
+                }
+            }
+            if (bestIdx == -1 || maxDist <= 0.0) return false;
+
+            const size_t idx1 = group[static_cast<size_t>(bestIdx)];
+            const size_t idx2 = group[static_cast<size_t>(bestIdx) + 1];
+            const double midX = std::midpoint(getX(idx1), getX(idx2));
+            if (canInsertPoint(midX)) {
+                AddPoint(midX, std::midpoint(getY(idx1), getY(idx2)), getEpoch(idx1));
+                return true;
+            }
+            return false;
+        };
+
+        for (int step = 0; step < n; ++step) {
             if (X.size() < 2) break;
-
-            auto getX = [&](int i) -> double {
-                if (i == 0) return v1X;
-                if (i <= static_cast<int>(X.size())) return X[i - 1];
-                return v2X;
-            };
-            auto getY = [&](int i) -> double {
-                if (i == 0) return v1Y;
-                if (i <= static_cast<int>(Y.size())) return Y[i - 1];
-                return v2Y;
-            };
-            auto getEpoch = [&](int i) -> uint32_t {
-                if (i == 0) return v1Epoch;
-                if (i <= static_cast<int>(epoch.size())) return epoch[i - 1];
-                return v2Epoch;
-            };
-
-            indices_list.clear();
-            andices_list.clear();
-            const int total = static_cast<int>(X.size()) + 2;
-            for (int i = 0; i < total; ++i) {
-                if (getY(i) > midY) {
-                    indices_list.push_back(i);
-                } else {
-                    andices_list.push_back(i);
-                }
-            }
-
-            if (indices_list.size() > 1) {
-                double maxDist = -1.0;
-                int bestIdx = -1;
-                for (size_t j = 0; j + 1 < indices_list.size(); ++j) {
-                    const double dist = getX(indices_list[j + 1]) - getX(indices_list[j]);
-                    if (dist > maxDist) {
-                        maxDist = dist;
-                        bestIdx = static_cast<int>(j);
-                    }
-                }
-                if (bestIdx == -1) break;
-                const int idx1 = indices_list[bestIdx], idx2 = indices_list[bestIdx + 1];
-                const double midX = (getX(idx1) + getX(idx2)) * 0.5;
-                if (canInsertPoint(midX)) {
-                    AddPoint(midX, (getY(idx1) + getY(idx2)) * 0.5, getEpoch(idx1));
-                }
-            }
-
-            if (andices_list.size() > 1) {
-                double maxDist = -1.0;
-                int bestIdx = -1;
-                for (size_t j = 0; j + 1 < andices_list.size(); ++j) {
-                    const double dist = getX(andices_list[j + 1]) - getX(andices_list[j]);
-                    if (dist > maxDist) {
-                        maxDist = dist;
-                        bestIdx = static_cast<int>(j);
-                    }
-                }
-                if (bestIdx == -1) break;
-                const int idx1 = andices_list[bestIdx], idx2 = andices_list[bestIdx + 1];
-                const double midX = (getX(idx1) + getX(idx2)) * 0.5;
-                if (canInsertPoint(midX)) {
-                    AddPoint(midX, (getY(idx1) + getY(idx2)) * 0.5, getEpoch(idx1));
-                }
-            }
+            const bool insertedHigh = tryInsertFromGroup(true);
+            const bool insertedLow = tryInsertFromGroup(false);
+            if (!insertedHigh && !insertedLow) break;
         }
-        changed = true;
     }
 
     [[nodiscard]] double GetStep() const noexcept {
@@ -835,11 +1001,26 @@ public:
 
         if (changed) update_spline();
 
-        auto [minIndex, maxIndex] = const_cast<TabulatedFunction*>(this)->NormaliseIndices();
-
         if (X.empty()) {
             ps << "%!PS\nshowpage\nquit\n";
-            return true;
+            ps.flush();
+            return ps.good();
+        }
+
+        const bool hasValidIndices = (indices.size() == X.size());
+        uint32_t rawMin = 0;
+        uint32_t minIndex = 1;
+        uint32_t maxIndex = static_cast<uint32_t>(X.size());
+        bool sequentialFallback = true;
+        if (hasValidIndices) {
+            const auto [min_it, max_it] = std::ranges::minmax_element(indices);
+            rawMin = *min_it;
+            const uint32_t rawMax = *max_it;
+            if (rawMax - rawMin < std::numeric_limits<uint32_t>::max() - 1) {
+                sequentialFallback = false;
+                minIndex = 1;
+                maxIndex = rawMax - rawMin + 1;
+            }
         }
 
         ps << R"(%!PS
@@ -930,13 +1111,17 @@ public:
         /y2 exch def /x2 exch def /y1 exch def /x1 exch def
         /dx x2 x1 sub def /dy y2 y1 sub def /ang dy dx atan def
         /len dx dup mul dy dup mul add sqrt def
-        /fact dimhead len 0.8 div div def
-        gsave
-            x2 y2 translate ang rotate
-            newpath 0 0 moveto dimhead neg 4 {dup} repeat -.25 mul lineto
-            .8 mul 0 lineto .25 mul lineto closepath fill
-        grestore
-        x2 dx fact mul sub y2 dy fact mul sub %% inside of the arrowhead
+        len 0 ne {
+            /fact dimhead len 0.8 div div def
+            gsave
+                x2 y2 translate ang rotate
+                newpath 0 0 moveto dimhead neg 4 {dup} repeat -.25 mul lineto
+                .8 mul 0 lineto .25 mul lineto closepath fill
+            grestore
+            x2 dx fact mul sub y2 dy fact mul sub %% inside of the arrowhead
+        } {
+            x2 y2
+        } ifelse
     end
 } bind def
 
@@ -1054,8 +1239,11 @@ public:
 
         ps << "/ColorValues [\n";
         buffer.clear();
-        for (size_t i = 0; i < indices.size(); ++i) {
-            std::format_to(std::back_inserter(buffer), " {}\t% {}\n", indices[i], i);
+        for (size_t i = 0; i < X.size(); ++i) {
+            const uint32_t idx = sequentialFallback
+                ? static_cast<uint32_t>(i + 1)
+                : (indices[i] - rawMin + 1);
+            std::format_to(std::back_inserter(buffer), " {}\t% {}\n", idx, i);
         }
         ps << buffer;
         ps << "] def\n";
@@ -1077,9 +1265,17 @@ public:
 w 10 div h 10 div w h gridwh
 
 /Translate { %% x y Translate
-	Ymin sub Ysize div h mul
+	Ysize 0 ne {
+		Ymin sub Ysize div h mul
+	} {
+		pop h 2 div
+	} ifelse
 	exch
-	Xmin sub Xsize div w mul
+	Xsize 0 ne {
+		Xmin sub Xsize div w mul
+	} {
+		pop w 2 div
+	} ifelse
 	exch 
 } bind def
 
@@ -1132,8 +1328,8 @@ pop
         ps << std::format("0 5 w 5 10 ({} - {}) horizontal_dim\n", ixmin, ixmax);
         ps << std::format("5 0 5 h 20 ({} - {}) vertical_dim\n", iymin, iymax);
         ps << "\nshowpage\nquit\n";
-
-        return true;
+        ps.flush();
+        return ps.good();
     }
 
     void FromDump(const tabulatedfunction::Dump& d) {
@@ -1148,25 +1344,43 @@ pop
             return;
         }
 
-        X.assign(d.x.begin(), d.x.begin() + n);
-        Y.assign(d.y.begin(), d.y.begin() + n);
-        epoch.assign(n, 0);
+        X.clear();
+        Y.clear();
+        epoch.clear();
+        X.reserve(n);
+        Y.reserve(n);
+        epoch.reserve(n);
         const size_t epCount = std::min(n, d.epoch.size());
-        std::copy_n(d.epoch.begin(), epCount, epoch.begin());
+        for (size_t i = 0; i < n; ++i) {
+            if (std::isnan(d.x[i])) {
+                continue;
+            }
+            X.push_back(d.x[i]);
+            Y.push_back(d.y[i]);
+            epoch.push_back(i < epCount ? d.epoch[i] : 0u);
+        }
+
+        if (X.empty()) {
+            Clear();
+            Order = d.order;
+            trapolation = d.trapolation;
+            return;
+        }
 
         if (!std::ranges::is_sorted(X)) {
             struct Point {
                 double x, y;
                 uint32_t epoch;
             };
-            std::vector<Point> pts(n);
-            for (size_t i = 0; i < n; ++i) {
+            const size_t m = X.size();
+            std::vector<Point> pts(m);
+            for (size_t i = 0; i < m; ++i) {
                 pts[i] = {X[i], Y[i], epoch[i]};
             }
             std::ranges::sort(pts, [](const Point& a, const Point& b) {
                 return a.x < b.x;
             });
-            for (size_t i = 0; i < n; ++i) {
+            for (size_t i = 0; i < m; ++i) {
                 X[i] = pts[i].x;
                 Y[i] = pts[i].y;
                 epoch[i] = pts[i].epoch;
@@ -1236,7 +1450,7 @@ pop
             from_json(j, d);
             FromDump(d);
             return true;
-        } catch (...) {
+        } catch (const nlohmann::json::exception&) {
             return false;
         }
     }

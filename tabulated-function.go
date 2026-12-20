@@ -1,6 +1,8 @@
 package tabulatedfunction
 
 import (
+	"bufio"
+	"container/heap"
 	"fmt"
 	"math"
 	"os"
@@ -46,7 +48,7 @@ func New() *TabulatedFunction {
 // splinevalue
 func (f *TabulatedFunction) F(xi float64) float64 {
 	l := len(f.X)
-	if l == 0 {
+	if l == 0 || math.IsNaN(xi) {
 		return math.NaN()
 	}
 	k, found := slices.BinarySearch(f.X, xi)
@@ -71,7 +73,7 @@ func (f *TabulatedFunction) F(xi float64) float64 {
 
 func (f *TabulatedFunction) Trapolate(xi float64, trapolation Trapolation) float64 {
 	l := len(f.X)
-	if l == 0 {
+	if l == 0 || math.IsNaN(xi) {
 		return math.NaN()
 	}
 	k, found := slices.BinarySearch(f.X, xi)
@@ -104,13 +106,45 @@ func (f *TabulatedFunction) Trapolate(xi float64, trapolation Trapolation) float
 	return f._interpolate(xi, left, right, trapolation)
 }
 
+func midpoint(a, b float64) float64 {
+	if (a < 0) != (b < 0) {
+		return a*0.5 + b*0.5
+	}
+	return a + (b-a)*0.5
+}
+
+func (f *TabulatedFunction) allocIndex() uint32 {
+	if f.nextIndex == 0 {
+		f.NormaliseIndices()
+		if f.nextIndex == 0 {
+			for i := range f.indices {
+				f.indices[i] = uint32(i + 1)
+			}
+			f.nextIndex = uint32(len(f.indices)) + 1
+		}
+	}
+	id := f.nextIndex
+	f.nextIndex++
+	return id
+}
+
 // _interpolate calculates the value at xi based on the surrounding points.
 // It assumes left and right indices are correctly set.
 func (f *TabulatedFunction) _interpolate(xi float64, left, right int, trapolation Trapolation) float64 {
+	n := len(f.X)
+	if n == 0 {
+		return math.NaN()
+	}
+	if right < 0 {
+		right = 0
+	} else if right >= n {
+		right = n - 1
+	}
+
 	switch trapolation {
 	case TrapolationLinear:
-		// If left==right, it's extrapolation. Return the boundary value.
-		if left == right || left < 0 || left >= len(f.X) {
+		// If left==right or left is out of bounds, return the boundary value.
+		if left == right || left < 0 || left >= n {
 			return f.Y[right]
 		}
 		if f.Order == 0 {
@@ -124,59 +158,50 @@ func (f *TabulatedFunction) _interpolate(xi float64, left, right int, trapolatio
 		dy := f.Y[right] - f.Y[left]
 		return f.Y[left] + dy*(xi-f.X[left])/dx
 
-		// Similar to Linear then switch to opposite value
+	// Step function returning the farther endpoint's Y value (and reflecting
+	// across [ymin, ymax] when extrapolating).
 	case TrapolationOpposite:
-		// If left==right, it's extrapolation. Return the boundary value.
-		if left == right || left < 0 || left >= len(f.X) {
-			return f.GetYmin() + f.GetYmax() - f.Y[right]
+		if left == right || left < 0 || left >= n {
+			return (f.GetYmin() - f.Y[right]) + f.GetYmax()
 		}
 
 		// Determine if xi is closer to the left or right point.
-		midpoint := (f.X[left] + f.X[right]) / 2.0
+		mid := midpoint(f.X[left], f.X[right])
 
-		if xi <= midpoint {
+		if xi <= mid {
 			return f.Y[right]
 		}
 		return f.Y[left]
 
 	case TrapolationShift:
-		if left < 0 || left >= len(f.X) {
+		if left == right || left < 0 || left >= n {
 			return f.Y[right]
 		}
-		return (f.Y[left] + f.Y[right]) / 2.0
+		return midpoint(f.Y[left], f.Y[right])
 
 	case TrapolationMinMax:
-		var v [2]float64
-
 		if left < 0 {
 			left = 0
-		}
-		if right >= len(f.X) {
-			right = len(f.X) - 1
+		} else if left >= n {
+			left = n - 1
 		}
 
 		if f.changed {
 			f.update_spline()
 		}
 
-		v[0] = 0
-		v[1] = 0
+		dMin := math.Abs(f.iymin-f.Y[left]) + math.Abs(f.iymin-f.Y[right])
+		dMax := math.Abs(f.iymax-f.Y[left]) + math.Abs(f.iymax-f.Y[right])
 
-		v[0] += math.Abs(f.iymin - f.Y[left])
-		v[0] += math.Abs(f.iymin - f.Y[right])
+		avg := midpoint(f.Y[left], f.Y[right])
 
-		v[1] += math.Abs(f.iymax - f.Y[left])
-		v[1] += math.Abs(f.iymax - f.Y[right])
-
-		avg := (f.Y[left] + f.Y[right]) / 2.0
-
-		if v[0] > v[1] {
-			return (f.iymin + avg) / 2.0
+		if dMin > dMax {
+			return midpoint(f.iymin, avg)
 		}
-		return (f.iymax + avg) / 2.0
+		return midpoint(f.iymax, avg)
 
 	case TrapolationNearest:
-		if left == right || left < 0 || left >= len(f.X) {
+		if left == right || left < 0 || left >= n {
 			return f.Y[right]
 		}
 		if math.Abs(xi-f.X[left]) < math.Abs(xi-f.X[right]) {
@@ -185,7 +210,7 @@ func (f *TabulatedFunction) _interpolate(xi float64, left, right int, trapolatio
 		return f.Y[right]
 
 	case TrapolationCosine:
-		if left == right || left < 0 || left >= len(f.X) {
+		if left == right || left < 0 || left >= n {
 			return f.Y[right]
 		}
 		dx := f.X[right] - f.X[left]
@@ -244,20 +269,23 @@ func (f *TabulatedFunction) SetOrder(new_value int) {
 	// With splines removed, Order > 1 has no effect.
 	// 0 = step, 1 = linear.
 	f.Order = new_value
-	f.changed = true
 }
 
 func (f *TabulatedFunction) SetTrapolation(new_value Trapolation) {
 	f.Trapolation = new_value
-	f.changed = true
 }
 
 func (f *TabulatedFunction) SetSize(size int) {
 	f.Size = size
-	f.changed = true
+	if f.Size > 0 && len(f.X) > f.Size {
+		f.enforceSizeLimit()
+	}
 }
 
 func (f *TabulatedFunction) AddPoint(Xn, Yn float64, epoch uint32) float64 {
+	if math.IsNaN(Xn) {
+		return math.NaN()
+	}
 	f.changed = true
 
 	n := len(f.X)
@@ -266,8 +294,7 @@ func (f *TabulatedFunction) AddPoint(Xn, Yn float64, epoch uint32) float64 {
 		f.X = append(f.X, Xn)
 		f.Y = append(f.Y, Yn)
 		f.epoch = append(f.epoch, epoch)
-		f.indices = append(f.indices, f.nextIndex)
-		f.nextIndex++
+		f.indices = append(f.indices, f.allocIndex())
 		f.enforceSizeLimit()
 		return Yn
 	}
@@ -277,8 +304,7 @@ func (f *TabulatedFunction) AddPoint(Xn, Yn float64, epoch uint32) float64 {
 		f.epoch[n-1] = epoch
 		old := f.Y[n-1]
 		f.Y[n-1] = Yn
-		f.indices[n-1] = f.nextIndex
-		f.nextIndex++
+		f.indices[n-1] = f.allocIndex()
 		return old
 	}
 
@@ -287,8 +313,7 @@ func (f *TabulatedFunction) AddPoint(Xn, Yn float64, epoch uint32) float64 {
 		f.X = slices.Insert(f.X, 0, Xn)
 		f.Y = slices.Insert(f.Y, 0, Yn)
 		f.epoch = slices.Insert(f.epoch, 0, epoch)
-		f.indices = slices.Insert(f.indices, 0, f.nextIndex)
-		f.nextIndex++
+		f.indices = slices.Insert(f.indices, 0, f.allocIndex())
 		f.enforceSizeLimit()
 		return Yn
 	}
@@ -298,26 +323,57 @@ func (f *TabulatedFunction) AddPoint(Xn, Yn float64, epoch uint32) float64 {
 		f.epoch[i] = epoch
 		old := f.Y[i]
 		f.Y[i] = Yn
-		f.indices[i] = f.nextIndex
-		f.nextIndex++
+		f.indices[i] = f.allocIndex()
 		return old
 	}
 
 	f.X = slices.Insert(f.X, i, Xn)
 	f.Y = slices.Insert(f.Y, i, Yn)
 	f.epoch = slices.Insert(f.epoch, i, epoch)
-	f.indices = slices.Insert(f.indices, i, f.nextIndex)
-	f.nextIndex++
+	f.indices = slices.Insert(f.indices, i, f.allocIndex())
 
 	f.enforceSizeLimit()
 	return Yn
 }
 
+type gapItem struct {
+	dist  float64
+	left  int
+	right int
+	verL  uint32
+	verR  uint32
+}
+
+type gapHeap []gapItem
+
+func (h gapHeap) Len() int { return len(h) }
+func (h gapHeap) Less(i, j int) bool {
+	if h[i].dist != h[j].dist {
+		return h[i].dist < h[j].dist
+	}
+	return h[i].left < h[j].left
+}
+func (h gapHeap) Swap(i, j int) { h[i], h[j] = h[j], h[i] }
+func (h *gapHeap) Push(x any)   { *h = append(*h, x.(gapItem)) }
+func (h *gapHeap) Pop() any {
+	old := *h
+	n := len(old)
+	item := old[n-1]
+	*h = old[:n-1]
+	return item
+}
+
 func (f *TabulatedFunction) enforceSizeLimit() {
-	for f.Size > 0 && len(f.X) > f.Size && len(f.X) >= 2 {
+	n := len(f.X)
+	if f.Size <= 0 || n <= f.Size || n < 2 {
+		return
+	}
+
+	// Fast-path: single merge (common during streaming AddPoint)
+	if n-f.Size == 1 {
 		minIdx := 0
 		minDist := f.X[1] - f.X[0]
-		for i := 1; i < len(f.X)-1; i++ {
+		for i := 1; i < n-1; i++ {
 			dist := f.X[i+1] - f.X[i]
 			if dist < minDist {
 				minDist = dist
@@ -325,15 +381,10 @@ func (f *TabulatedFunction) enforceSizeLimit() {
 			}
 		}
 
-		mergedX := (f.X[minIdx] + f.X[minIdx+1]) / 2.0
-		mergedY := (f.Y[minIdx] + f.Y[minIdx+1]) / 2.0
-		mergedEpoch := max(f.epoch[minIdx], f.epoch[minIdx+1])
-
-		f.X[minIdx] = mergedX
-		f.Y[minIdx] = mergedY
-		f.epoch[minIdx] = mergedEpoch
-		f.indices[minIdx] = f.nextIndex
-		f.nextIndex++
+		f.X[minIdx] = midpoint(f.X[minIdx], f.X[minIdx+1])
+		f.Y[minIdx] = midpoint(f.Y[minIdx], f.Y[minIdx+1])
+		f.epoch[minIdx] = max(f.epoch[minIdx], f.epoch[minIdx+1])
+		f.indices[minIdx] = f.allocIndex()
 
 		f.X = slices.Delete(f.X, minIdx+1, minIdx+2)
 		f.Y = slices.Delete(f.Y, minIdx+1, minIdx+2)
@@ -341,7 +392,89 @@ func (f *TabulatedFunction) enforceSizeLimit() {
 		f.indices = slices.Delete(f.indices, minIdx+1, minIdx+2)
 
 		f.changed = true
+		return
 	}
+
+	// Bulk reduction: O(N + k log N) using min-heap + doubly-linked indices
+	prev := make([]int, n)
+	next := make([]int, n)
+	alive := make([]bool, n)
+	ver := make([]uint32, n)
+	h := make(gapHeap, 0, n-1)
+
+	for i := 0; i < n; i++ {
+		prev[i] = i - 1
+		if i+1 < n {
+			next[i] = i + 1
+			h = append(h, gapItem{
+				dist:  f.X[i+1] - f.X[i],
+				left:  i,
+				right: i + 1,
+			})
+		} else {
+			next[i] = -1
+		}
+		alive[i] = true
+	}
+	heap.Init(&h)
+
+	remaining := n
+	for remaining > f.Size && remaining >= 2 && h.Len() > 0 {
+		item := heap.Pop(&h).(gapItem)
+		l, r := item.left, item.right
+		if !alive[l] || !alive[r] || next[l] != r || prev[r] != l || ver[l] != item.verL || ver[r] != item.verR {
+			continue
+		}
+
+		f.X[l] = midpoint(f.X[l], f.X[r])
+		f.Y[l] = midpoint(f.Y[l], f.Y[r])
+		f.epoch[l] = max(f.epoch[l], f.epoch[r])
+		f.indices[l] = f.allocIndex()
+		alive[r] = false
+		ver[l]++
+		ver[r]++
+
+		nr := next[r]
+		next[l] = nr
+		if nr != -1 {
+			prev[nr] = l
+			heap.Push(&h, gapItem{
+				dist:  f.X[nr] - f.X[l],
+				left:  l,
+				right: nr,
+				verL:  ver[l],
+				verR:  ver[nr],
+			})
+		}
+		if pl := prev[l]; pl != -1 {
+			heap.Push(&h, gapItem{
+				dist:  f.X[l] - f.X[pl],
+				left:  pl,
+				right: l,
+				verL:  ver[pl],
+				verR:  ver[l],
+			})
+		}
+		remaining--
+	}
+
+	w := 0
+	for i := 0; i < n; i++ {
+		if alive[i] {
+			if w != i {
+				f.X[w] = f.X[i]
+				f.Y[w] = f.Y[i]
+				f.epoch[w] = f.epoch[i]
+				f.indices[w] = f.indices[i]
+			}
+			w++
+		}
+	}
+	f.X = f.X[:w]
+	f.Y = f.Y[:w]
+	f.epoch = f.epoch[:w]
+	f.indices = f.indices[:w]
+	f.changed = true
 }
 
 func (f *TabulatedFunction) LoadConstant(new_Y, new_xmin, new_xmax float64) {
@@ -352,9 +485,8 @@ func (f *TabulatedFunction) LoadConstant(new_Y, new_xmin, new_xmax float64) {
 	f.X = []float64{f.ixmin}
 	f.Y = []float64{f.iymin}
 	f.epoch = []uint32{0}
-	f.indices = []uint32{f.nextIndex}
-	f.nextIndex++
-	f.istep = f.ixmax - f.ixmin
+	f.indices = []uint32{f.allocIndex()}
+	f.istep = max(0.0, f.ixmax-f.ixmin)
 	f.changed = false
 }
 
@@ -391,6 +523,15 @@ func (f *TabulatedFunction) NormaliseIndices() (uint32, uint32) {
 		}
 	}
 
+	// Guard against uint32 overflow in maxIndex - minIndex + 2.
+	if maxIndex-minIndex >= math.MaxUint32-1 {
+		for i := range f.indices {
+			f.indices[i] = uint32(i + 1)
+		}
+		f.nextIndex = uint32(len(f.indices)) + 1
+		return 1, uint32(len(f.indices))
+	}
+
 	for i := range f.indices {
 		f.indices[i] = f.indices[i] - minIndex + 1
 	}
@@ -422,52 +563,72 @@ func (f *TabulatedFunction) Multiply(by *TabulatedFunction) {
 	if by.changed {
 		by.update_spline()
 	}
-	if len(f.X) == 0 {
+	nf := len(f.X)
+	nb := len(by.X)
+	if nf == 0 {
 		return
 	}
-	if len(by.X) == 0 {
+	if nb == 0 {
 		f.Clear()
 		return
 	}
 
-	// Two-pointer merge over already sorted X slices
-	capGuess := len(f.X) + len(by.X)
-	sortedX := make([]float64, 0, capGuess)
+	// Single-pass O(N + M) two-pointer merge with inline O(1) evaluation.
+	capGuess := nf + nb
+	newX := make([]float64, 0, capGuess)
+	newY := make([]float64, 0, capGuess)
+	newEpoch := make([]uint32, 0, capGuess)
+	newIndices := make([]uint32, 0, capGuess)
+
 	i, j := 0, 0
-	for i < len(f.X) && j < len(by.X) {
-		if f.X[i] < by.X[j] {
-			sortedX = append(sortedX, f.X[i])
+	for i < nf || j < nb {
+		var x, yf, yb float64
+		if i < nf && (j >= nb || f.X[i] < by.X[j]) {
+			x = f.X[i]
+			yf = f.Y[i]
+			bLeft := j - 1
+			if bLeft < 0 {
+				bLeft = 0
+			}
+			bRight := j
+			if bRight >= nb {
+				bRight = nb - 1
+			}
+			yb = by._interpolate(x, bLeft, bRight, by.Trapolation)
 			i++
-		} else if f.X[i] > by.X[j] {
-			sortedX = append(sortedX, by.X[j])
+		} else if j < nb && (i >= nf || by.X[j] < f.X[i]) {
+			x = by.X[j]
+			yb = by.Y[j]
+			fLeft := i - 1
+			if fLeft < 0 {
+				fLeft = 0
+			}
+			fRight := i
+			if fRight >= nf {
+				fRight = nf - 1
+			}
+			yf = f._interpolate(x, fLeft, fRight, f.Trapolation)
 			j++
 		} else {
-			sortedX = append(sortedX, f.X[i])
+			x = f.X[i]
+			yf = f.Y[i]
+			yb = by.Y[j]
 			i++
 			j++
 		}
-	}
-	sortedX = append(sortedX, f.X[i:]...)
-	sortedX = append(sortedX, by.X[j:]...)
 
-	k := len(sortedX)
-	newY := make([]float64, k)
-	newEpoch := make([]uint32, k)
-	newIndices := make([]uint32, k)
-
-	for i, x := range sortedX {
-		newY[i] = f.F(x) * by.F(x)
-		newEpoch[i] = 0
-		newIndices[i] = f.nextIndex
-		f.nextIndex++
+		newX = append(newX, x)
+		newY = append(newY, yf*yb)
+		newEpoch = append(newEpoch, 0)
+		newIndices = append(newIndices, f.allocIndex())
 	}
 
-	f.X = sortedX
+	f.X = newX
 	f.Y = newY
 	f.epoch = newEpoch
 	f.indices = newIndices
-
 	f.changed = true
+	f.enforceSizeLimit()
 }
 
 func (f *TabulatedFunction) MultiplyByScalar(by float64) {
@@ -478,6 +639,9 @@ func (f *TabulatedFunction) MultiplyByScalar(by float64) {
 }
 
 func (f *TabulatedFunction) Assign(s *TabulatedFunction) {
+	if f == s {
+		return
+	}
 	f.ixmin = s.ixmin
 	f.ixmax = s.ixmax
 	f.iymin = s.iymin
@@ -487,12 +651,12 @@ func (f *TabulatedFunction) Assign(s *TabulatedFunction) {
 	f.Trapolation = s.Trapolation
 	f.Size = s.Size
 	f.nextIndex = s.nextIndex
+	f.changed = s.changed
 
 	f.X = slices.Clone(s.X)
 	f.Y = slices.Clone(s.Y)
 	f.epoch = slices.Clone(s.epoch)
 	f.indices = slices.Clone(s.indices)
-	f.changed = true
 }
 
 func (f *TabulatedFunction) Merge(m *TabulatedFunction) {
@@ -500,7 +664,15 @@ func (f *TabulatedFunction) Merge(m *TabulatedFunction) {
 		return
 	}
 	if len(f.X) == 0 {
-		f.Assign(m)
+		f.X = slices.Clone(m.X)
+		f.Y = slices.Clone(m.Y)
+		f.epoch = slices.Clone(m.epoch)
+		f.indices = make([]uint32, len(m.X))
+		for i := range f.indices {
+			f.indices[i] = f.allocIndex()
+		}
+		f.changed = true
+		f.enforceSizeLimit()
 		return
 	}
 
@@ -518,40 +690,38 @@ func (f *TabulatedFunction) Merge(m *TabulatedFunction) {
 			newEpoch = append(newEpoch, f.epoch[i])
 			newIndices = append(newIndices, f.indices[i])
 			i++
-		} else if f.X[i] > m.X[j] {
-			newX = append(newX, m.X[j])
-			newY = append(newY, m.Y[j])
-			newEpoch = append(newEpoch, m.epoch[j])
-			newIndices = append(newIndices, m.indices[j])
-			j++
 		} else {
 			newX = append(newX, m.X[j])
 			newY = append(newY, m.Y[j])
 			newEpoch = append(newEpoch, m.epoch[j])
-			newIndices = append(newIndices, m.indices[j])
-			i++
+			newIndices = append(newIndices, f.allocIndex())
+			if f.X[i] == m.X[j] {
+				i++
+			}
 			j++
 		}
 	}
-	for ; i < len(f.X); i++ {
-		newX = append(newX, f.X[i])
-		newY = append(newY, f.Y[i])
-		newEpoch = append(newEpoch, f.epoch[i])
-		newIndices = append(newIndices, f.indices[i])
+	if i < len(f.X) {
+		newX = append(newX, f.X[i:]...)
+		newY = append(newY, f.Y[i:]...)
+		newEpoch = append(newEpoch, f.epoch[i:]...)
+		newIndices = append(newIndices, f.indices[i:]...)
 	}
-	for ; j < len(m.X); j++ {
-		newX = append(newX, m.X[j])
-		newY = append(newY, m.Y[j])
-		newEpoch = append(newEpoch, m.epoch[j])
-		newIndices = append(newIndices, m.indices[j])
+	if j < len(m.X) {
+		newX = append(newX, m.X[j:]...)
+		newY = append(newY, m.Y[j:]...)
+		newEpoch = append(newEpoch, m.epoch[j:]...)
+		for ; j < len(m.X); j++ {
+			newIndices = append(newIndices, f.allocIndex())
+		}
 	}
 
 	f.X = newX
 	f.Y = newY
 	f.epoch = newEpoch
 	f.indices = newIndices
-	f.nextIndex = max(f.nextIndex, m.nextIndex)
 	f.changed = true
+	f.enforceSizeLimit()
 }
 
 func (f *TabulatedFunction) Integrate() float64 {
@@ -569,7 +739,7 @@ func (f *TabulatedFunction) Integrate() float64 {
 			continue
 		}
 		term1 := (2.0 - h2/h1) * f.Y[i]
-		term2 := ((h1 + h2) * (h1 + h2) / (h1 * h2)) * f.Y[i+1]
+		term2 := ((h1 + h2) / h1) * ((h1 + h2) / h2) * f.Y[i+1]
 		term3 := (2.0 - h1/h2) * f.Y[i+2]
 		sum += (h1 + h2) / 6.0 * (term1 + term2 + term3)
 	}
@@ -617,13 +787,12 @@ func (f *TabulatedFunction) MorePoints() {
 
 	for i := 0; i < numPoints-1; i++ {
 		x1, x2 := f.X[i], f.X[i+1]
-		midX := (x1 + x2) / 2.0
+		midX := midpoint(x1, x2)
 
 		newX = append(newX, midX)
 		newY = append(newY, f._interpolate(midX, i, i+1, f.Trapolation))
-		newEpoch = append(newEpoch, f.epoch[i+1])
-		newIndices = append(newIndices, f.nextIndex)
-		f.nextIndex++
+		newEpoch = append(newEpoch, max(f.epoch[i], f.epoch[i+1]))
+		newIndices = append(newIndices, f.allocIndex())
 
 		newX = append(newX, x2)
 		newY = append(newY, f.Y[i+1])
@@ -636,6 +805,7 @@ func (f *TabulatedFunction) MorePoints() {
 	f.epoch = newEpoch
 	f.indices = newIndices
 	f.changed = true
+	f.enforceSizeLimit()
 }
 
 func (f *TabulatedFunction) Derivative() {
@@ -648,36 +818,74 @@ func (f *TabulatedFunction) Derivative() {
 		f.changed = true
 		return
 	}
-	newY := make([]float64, n)
 	if n == 2 {
-		slope := (f.Y[1] - f.Y[0]) / (f.X[1] - f.X[0])
-		newY[0] = slope
-		newY[1] = slope
+		dx := f.X[1] - f.X[0]
+		slope := 0.0
+		if dx != 0 {
+			slope = (f.Y[1] - f.Y[0]) / dx
+		}
+		f.Y[0] = slope
+		f.Y[1] = slope
 	} else {
-		// Forward 3-point difference at the left boundary
+		// In-place 3-point finite difference matching C++ implementation.
 		h0 := f.X[1] - f.X[0]
 		h1 := f.X[2] - f.X[1]
-		newY[0] = -f.Y[0]*(2*h0+h1)/(h0*(h0+h1)) + f.Y[1]*(h0+h1)/(h0*h1) - f.Y[2]*h0/(h1*(h0+h1))
-
-		// Central 3-point difference for interior points
-		for i := 1; i < n-1; i++ {
-			hPrev := f.X[i] - f.X[i-1]
-			hNext := f.X[i+1] - f.X[i]
-			newY[i] = -f.Y[i-1]*hNext/(hPrev*(hPrev+hNext)) + f.Y[i]*(hNext-hPrev)/(hPrev*hNext) + f.Y[i+1]*hPrev/(hNext*(hPrev+hNext))
+		var d0 float64
+		if h0 != 0 && h1 != 0 && h0+h1 != 0 {
+			d0 = -f.Y[0]*(2*h0+h1)/(h0*(h0+h1)) + f.Y[1]*(h0+h1)/(h0*h1) - f.Y[2]*h0/(h1*(h0+h1))
+		} else if h0 != 0 {
+			d0 = (f.Y[1] - f.Y[0]) / h0
 		}
 
-		// Backward 3-point difference at the right boundary
-		hPrev := f.X[n-2] - f.X[n-3]
+		yLast3 := f.Y[n-3]
+		yLast2 := f.Y[n-2]
+		yLast1 := f.Y[n-1]
+
+		hPrev := h0
+		yPrev := f.Y[0]
+		yCurr := f.Y[1]
+		prevD := d0
+
+		for i := 1; i < n-1; i++ {
+			hNext := f.X[i+1] - f.X[i]
+			yNext := f.Y[i+1]
+			var di float64
+			if hPrev != 0 && hNext != 0 && hPrev+hNext != 0 {
+				di = -yPrev*hNext/(hPrev*(hPrev+hNext)) + yCurr*(hNext-hPrev)/(hPrev*hNext) + yNext*hPrev/(hNext*(hPrev+hNext))
+			} else if hNext != 0 {
+				di = (yNext - yCurr) / hNext
+			} else if hPrev != 0 {
+				di = (yCurr - yPrev) / hPrev
+			}
+			f.Y[i-1] = prevD
+			prevD = di
+			yPrev = yCurr
+			yCurr = yNext
+			hPrev = hNext
+		}
+
+		hPenult := f.X[n-2] - f.X[n-3]
 		hLast := f.X[n-1] - f.X[n-2]
-		newY[n-1] = f.Y[n-3]*hLast/(hPrev*(hPrev+hLast)) - f.Y[n-2]*(hPrev+hLast)/(hPrev*hLast) + f.Y[n-1]*(hPrev+2*hLast)/(hLast*(hPrev+hLast))
+		var dLast float64
+		if hPenult != 0 && hLast != 0 && hPenult+hLast != 0 {
+			dLast = yLast3*hLast/(hPenult*(hPenult+hLast)) - yLast2*(hPenult+hLast)/(hPenult*hLast) + yLast1*(hPenult+2*hLast)/(hLast*(hPenult+hLast))
+		} else if hLast != 0 {
+			dLast = (yLast1 - yLast2) / hLast
+		}
+		f.Y[n-2] = prevD
+		f.Y[n-1] = dLast
 	}
-	f.Y = newY
 	f.changed = true
 }
 
 func (f *TabulatedFunction) Integral() {
 	n := len(f.X)
-	if n < 2 {
+	if n == 0 {
+		return
+	}
+	if n == 1 {
+		f.Y[0] = 0
+		f.changed = true
 		return
 	}
 	prevY := f.Y[0]
@@ -702,97 +910,80 @@ func (f *TabulatedFunction) Expand(n int) {
 	v1X, v1Y, v1Epoch := f.ixmin-f.istep, f.iymax, f.epoch[0]
 	v2X, v2Y, v2Epoch := f.ixmax+f.istep, f.iymax, f.epoch[len(f.X)-1]
 
-	midY := (f.iymin + f.iymax) / 2.0
-	var indices []int
-	var andices []int
+	midY := midpoint(f.iymin, f.iymax)
+	var group []int
 
-	for step := 0; step < n; step++ {
+	getX := func(i int) float64 {
+		if i == 0 {
+			return v1X
+		} else if i <= len(f.X) {
+			return f.X[i-1]
+		}
+		return v2X
+	}
+	getY := func(i int) float64 {
+		if i == 0 {
+			return v1Y
+		} else if i <= len(f.Y) {
+			return f.Y[i-1]
+		}
+		return v2Y
+	}
+	getEpoch := func(i int) uint32 {
+		if i == 0 {
+			return v1Epoch
+		} else if i <= len(f.epoch) {
+			return f.epoch[i-1]
+		}
+		return v2Epoch
+	}
+
+	tryInsertFromGroup := func(above bool) bool {
 		if f.changed {
 			f.update_spline()
-			midY = (f.iymin + f.iymax) / 2.0
+			midY = midpoint(f.iymin, f.iymax)
 		}
+		group = group[:0]
+		total := len(f.X) + 2
+		for i := 0; i < total; i++ {
+			if (getY(i) > midY) == above {
+				group = append(group, i)
+			}
+		}
+		if len(group) <= 1 {
+			return false
+		}
+		maxDist := -1.0
+		bestIdx := -1
+		for j := 0; j < len(group)-1; j++ {
+			dist := getX(group[j+1]) - getX(group[j])
+			if dist > maxDist {
+				maxDist = dist
+				bestIdx = j
+			}
+		}
+		if bestIdx == -1 || maxDist <= 0 {
+			return false
+		}
+		idx1, idx2 := group[bestIdx], group[bestIdx+1]
+		midX := midpoint(getX(idx1), getX(idx2))
+		if f.canInsertPoint(midX) {
+			f.AddPoint(midX, midpoint(getY(idx1), getY(idx2)), getEpoch(idx1))
+			return true
+		}
+		return false
+	}
+
+	for step := 0; step < n; step++ {
 		if len(f.X) < 2 {
 			break
 		}
-
-		getX := func(i int) float64 {
-			if i == 0 {
-				return v1X
-			} else if i <= len(f.X) {
-				return f.X[i-1]
-			}
-			return v2X
-		}
-		getY := func(i int) float64 {
-			if i == 0 {
-				return v1Y
-			} else if i <= len(f.Y) {
-				return f.Y[i-1]
-			}
-			return v2Y
-		}
-		getEpoch := func(i int) uint32 {
-			if i == 0 {
-				return v1Epoch
-			} else if i <= len(f.epoch) {
-				return f.epoch[i-1]
-			}
-			return v2Epoch
-		}
-
-		indices = indices[:0]
-		andices = andices[:0]
-		total := len(f.X) + 2
-		for i := 0; i < total; i++ {
-			if getY(i) > midY {
-				indices = append(indices, i)
-			} else {
-				andices = append(andices, i)
-			}
-		}
-
-		if len(indices) > 1 {
-			maxDist := -1.0
-			bestIdx := -1
-			for j := 0; j < len(indices)-1; j++ {
-				dist := getX(indices[j+1]) - getX(indices[j])
-				if dist > maxDist {
-					maxDist = dist
-					bestIdx = j
-				}
-			}
-			if bestIdx == -1 {
-				break
-			}
-			idx1, idx2 := indices[bestIdx], indices[bestIdx+1]
-			midX := (getX(idx1) + getX(idx2)) / 2.0
-			if f.canInsertPoint(midX) {
-				f.AddPoint(midX, (getY(idx1)+getY(idx2))/2.0, getEpoch(idx1))
-			}
-		}
-
-		if len(andices) > 1 {
-			maxDist := -1.0
-			bestIdx := -1
-			for j := 0; j < len(andices)-1; j++ {
-				dist := getX(andices[j+1]) - getX(andices[j])
-				if dist > maxDist {
-					maxDist = dist
-					bestIdx = j
-				}
-			}
-			if bestIdx == -1 {
-				break
-			}
-			idx1, idx2 := andices[bestIdx], andices[bestIdx+1]
-			midX := (getX(idx1) + getX(idx2)) / 2.0
-			if f.canInsertPoint(midX) {
-				f.AddPoint(midX, (getY(idx1)+getY(idx2))/2.0, getEpoch(idx1))
-			}
+		insertedHigh := tryInsertFromGroup(true)
+		insertedLow := tryInsertFromGroup(false)
+		if !insertedHigh && !insertedLow {
+			break
 		}
 	}
-
-	f.changed = true
 }
 
 func (f *TabulatedFunction) GetStep() float64 {
@@ -875,29 +1066,63 @@ func (f *TabulatedFunction) Epoch(epoch uint32) {
 // https://github.com/rsmith-nl/ps-lib/blob/main/grid.inc
 // https://stackoverflow.com/a/20866012
 
-func (f *TabulatedFunction) DrawPS(path string) error {
-	ps, err := os.Create(path)
+func (f *TabulatedFunction) DrawPS(path string) (retErr error) {
+	file, err := os.Create(path)
 	if err != nil {
 		return err
 	}
-	defer ps.Close()
+	ps := bufio.NewWriter(file)
+	defer func() {
+		if ferr := ps.Flush(); ferr != nil && retErr == nil {
+			retErr = ferr
+		}
+		if cerr := file.Close(); cerr != nil && retErr == nil {
+			retErr = cerr
+		}
+	}()
 
 	if f.changed {
 		f.update_spline()
 	}
 
-	minIndex, maxIndex := f.NormaliseIndices()
-
 	// If there are no points, draw a blank page and exit to avoid errors.
 	if len(f.X) == 0 {
-		fmt.Fprintf(ps, `%%!PS
+		_, err = fmt.Fprintf(ps, `%%!PS
 showpage
 quit
 `)
-		return nil
+		return err
 	}
 
-	fmt.Fprintf(ps, `%%!PS
+	hasValidIndices := len(f.indices) == len(f.X)
+	var minIndex, maxIndex, rawMin uint32
+	sequentialFallback := false
+	if hasValidIndices {
+		rawMin = f.indices[0]
+		rawMax := f.indices[0]
+		for _, idx := range f.indices {
+			if idx < rawMin {
+				rawMin = idx
+			}
+			if idx > rawMax {
+				rawMax = idx
+			}
+		}
+		if rawMax-rawMin >= math.MaxUint32-1 {
+			sequentialFallback = true
+			minIndex = 1
+			maxIndex = uint32(len(f.X))
+		} else {
+			minIndex = 1
+			maxIndex = rawMax - rawMin + 1
+		}
+	} else {
+		sequentialFallback = true
+		minIndex = 1
+		maxIndex = uint32(len(f.X))
+	}
+
+	if _, err = fmt.Fprintf(ps, `%%!PS
 	%% This is the color that the grid is drawn in.
 /grid_major_color {1 .6 .6} def
 /grid_color {.7 1 1} def
@@ -985,13 +1210,17 @@ quit
         /y2 exch def /x2 exch def /y1 exch def /x1 exch def
         /dx x2 x1 sub def /dy y2 y1 sub def /ang dy dx atan def
         /len dx dup mul dy dup mul add sqrt def
-        /fact dimhead len 0.8 div div def
-        gsave
-            x2 y2 translate ang rotate
-            newpath 0 0 moveto dimhead neg 4 {dup} repeat -.25 mul lineto
-            .8 mul 0 lineto .25 mul lineto closepath fill
-        grestore
-        x2 dx fact mul sub y2 dy fact mul sub %% inside of the arrowhead
+        len 0 ne {
+            /fact dimhead len 0.8 div div def
+            gsave
+                x2 y2 translate ang rotate
+                newpath 0 0 moveto dimhead neg 4 {dup} repeat -.25 mul lineto
+                .8 mul 0 lineto .25 mul lineto closepath fill
+            grestore
+            x2 dx fact mul sub y2 dy fact mul sub %% inside of the arrowhead
+        } {
+            x2 y2
+        } ifelse
     end
 } bind def
 
@@ -1076,17 +1305,33 @@ quit
 } bind def
 
 
-`)
-
-	fmt.Fprintf(ps, "/XValues [\n")
-	for i, x := range f.X {
-		fmt.Fprintf(ps, " %v\t%% %v\n", (x-f.ixmin)/(f.ixmax-f.ixmin), i)
+`); err != nil {
+		return err
 	}
-	fmt.Fprintf(ps, "] def\n")
 
-	fmt.Fprintf(ps, "/YValues [\n")
+	xRange := 1.0
+	if f.ixmax != f.ixmin {
+		xRange = f.ixmax - f.ixmin
+	}
+	if _, err = fmt.Fprintf(ps, "/XValues [\n"); err != nil {
+		return err
+	}
+	for i, x := range f.X {
+		if _, err = fmt.Fprintf(ps, " %v\t%% %v\n", (x-f.ixmin)/xRange, i); err != nil {
+			return err
+		}
+	}
+	if _, err = fmt.Fprintf(ps, "] def\n"); err != nil {
+		return err
+	}
+
+	if _, err = fmt.Fprintf(ps, "/YValues [\n"); err != nil {
+		return err
+	}
 	for i, y := range f.Y {
-		fmt.Fprintf(ps, " %v\t%% %v", y, i)
+		if _, err = fmt.Fprintf(ps, " %v\t%% %v", y, i); err != nil {
+			return err
+		}
 		if i > 0 && i < len(f.X)-1 {
 			yPrev := f.Y[i-1]
 			yNext := f.Y[i+1]
@@ -1097,47 +1342,69 @@ quit
 			dy := yNext - yPrev
 			dx1 := xCurr - xPrev
 			dx2 := xNext - xPrev
-			val := yPrev + dy*dx1/dx2
-			fmt.Fprintf(ps, "\t%% interp: %v", val)
+			val := yPrev
+			if dx2 != 0 {
+				val = yPrev + dy*dx1/dx2
+			}
+			if _, err = fmt.Fprintf(ps, "\t%% interp: %v", val); err != nil {
+				return err
+			}
 		}
-		fmt.Fprintf(ps, "\n")
+		if _, err = fmt.Fprintf(ps, "\n"); err != nil {
+			return err
+		}
 	}
-	fmt.Fprintf(ps, "] def\n")
-
-	fmt.Fprintf(ps, "/ColorValues [\n")
-	for i, idx := range f.indices {
-		fmt.Fprintf(ps, " %v\t%% %v\n", idx, i)
+	if _, err = fmt.Fprintf(ps, "] def\n"); err != nil {
+		return err
 	}
-	fmt.Fprintf(ps, "] def\n")
 
-	fmt.Fprintf(ps, "/MinIdx %v def\n", minIndex)
-	fmt.Fprintf(ps, "/MaxIdx %v def\n", maxIndex)
+	if _, err = fmt.Fprintf(ps, "/ColorValues [\n"); err != nil {
+		return err
+	}
+	for i := range f.X {
+		var idx uint32
+		if sequentialFallback {
+			idx = uint32(i + 1)
+		} else {
+			idx = f.indices[i] - rawMin + 1
+		}
+		if _, err = fmt.Fprintf(ps, " %v\t%% %v\n", idx, i); err != nil {
+			return err
+		}
+	}
+	if _, err = fmt.Fprintf(ps, "] def\n"); err != nil {
+		return err
+	}
 
-	fmt.Fprintf(ps, "/Xmin 0 def\n")
-	fmt.Fprintf(ps, "/Xmax 1 def\n")
-	fmt.Fprintf(ps, "/Ymin %v def\n", f.iymin)
-	fmt.Fprintf(ps, "/Ymax %v def\n", f.iymax)
+	if _, err = fmt.Fprintf(ps, "/MinIdx %v def\n/MaxIdx %v def\n/Xmin 0 def\n/Xmax 1 def\n/Ymin %v def\n/Ymax %v def\n",
+		minIndex, maxIndex, f.iymin, f.iymax); err != nil {
+		return err
+	}
 
-	fmt.Fprintf(ps, `
+	if _, err = fmt.Fprintf(ps, `
 /Xsize Xmax Xmin sub def
 /Ysize Ymax Ymin sub def
-`)
 
-	fmt.Fprintf(ps, `
 /w currentpagedevice /PageSize get 0 get def
 /h currentpagedevice /PageSize get 1 get def
 
 w 10 div h 10 div w h gridwh
 
 /Translate { %% x y Translate
-	Ymin sub Ysize div h mul
+	Ysize 0 ne {
+		Ymin sub Ysize div h mul
+	} {
+		pop h 2 div
+	} ifelse
 	exch
-	Xmin sub Xsize div w mul
-	exch 
+	Xsize 0 ne {
+		Xmin sub Xsize div w mul
+	} {
+		pop w 2 div
+	} ifelse
+	exch
 } bind def
-`)
 
-	fmt.Fprintf(ps, `
 %% lines
 
 1 1 XValues length 1 sub {  %% i    push integer i = 1 .. length(XValues)-1 on each iteration
@@ -1162,9 +1429,7 @@ lineto
 stroke
 pop                     %% discard index variable
 } for
-`)
 
-	fmt.Fprintf(ps, `
 %% dots
 
 newpath
@@ -1186,23 +1451,22 @@ radius 0 360 arc        %% i    draw the next point
 stroke
 pop                     %%      discard index variable
 } for
-`)
+`); err != nil {
+		return err
+	}
 
-	fmt.Fprintf(ps, `0 5 w 5 10 (%v - %v) horizontal_dim
-	`, f.ixmin, f.ixmax)
-	fmt.Fprintf(ps, `5 0 5 h 20 (%v - %v) vertical_dim
-	`, f.iymin, f.iymax)
-
-	fmt.Fprintf(ps, `
-
-showpage
-quit
-`)
+	if _, err = fmt.Fprintf(ps, "0 5 w 5 10 (%v - %v) horizontal_dim\n\t5 0 5 h 20 (%v - %v) vertical_dim\n\t\n\nshowpage\nquit\n",
+		f.ixmin, f.ixmax, f.iymin, f.iymax); err != nil {
+		return err
+	}
 
 	return nil
 }
 
 func (f *TabulatedFunction) canInsertPoint(x float64) bool {
+	if math.IsNaN(x) {
+		return false
+	}
 	if f.changed {
 		f.update_spline()
 	}

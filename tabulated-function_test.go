@@ -1050,6 +1050,233 @@ func TestSizeLimit(t *testing.T) {
 	}
 }
 
+func TestRegressionFixes(t *testing.T) {
+	// 1. NaN guards
+	f := New()
+	f.AddPoint(1, 10, 0)
+	f.AddPoint(2, 20, 0)
+	if !math.IsNaN(f.AddPoint(math.NaN(), 99, 0)) {
+		t.Error("AddPoint(NaN) should return NaN")
+	}
+	if f.GetNdots() != 2 {
+		t.Errorf("AddPoint(NaN) must not insert point, got %d", f.GetNdots())
+	}
+	if !math.IsNaN(f.F(math.NaN())) {
+		t.Error("F(NaN) should return NaN")
+	}
+	if !math.IsNaN(f.Trapolate(math.NaN(), TrapolationLinear)) {
+		t.Error("Trapolate(NaN) should return NaN")
+	}
+	if f.canInsertPoint(math.NaN()) {
+		t.Error("canInsertPoint(NaN) should return false")
+	}
+
+	// 2. SetOrder / SetTrapolation / SetSize do not invalidate cache
+	_ = f.GetXmin()
+	if f.changed {
+		t.Fatal("expected changed=false after GetXmin")
+	}
+	f.SetOrder(0)
+	f.SetTrapolation(TrapolationNearest)
+	f.SetSize(10)
+	if f.changed {
+		t.Error("SetOrder/SetTrapolation/SetSize should not set changed=true")
+	}
+	f.SetOrder(1)
+	f.SetTrapolation(TrapolationLinear)
+	f.SetSize(0)
+
+	// 3. Assign preserves changed=false and handles self-assignment
+	dest := New()
+	dest.Assign(f)
+	if dest.changed {
+		t.Error("Assign should preserve changed=false")
+	}
+	dest.Assign(dest)
+	if dest.GetNdots() != 2 {
+		t.Errorf("self-Assign altered point count: %d", dest.GetNdots())
+	}
+
+	// 4. Bulk SetSize enforcement (heap path)
+	bulk := New()
+	xs := []float64{0, 10, 11, 20, 20.5, 30}
+	for i, x := range xs {
+		bulk.AddPoint(x, x*2, uint32(i+1))
+	}
+	bulk.SetSize(3)
+	if bulk.GetNdots() != 3 {
+		t.Fatalf("SetSize(3) should trim immediately, got %d", bulk.GetNdots())
+	}
+	for i := 1; i < bulk.GetNdots(); i++ {
+		if bulk.X[i] <= bulk.X[i-1] {
+			t.Errorf("bulk SetSize broke sorting: %v", bulk.X)
+		}
+	}
+
+	// 5. LoadConstant reversed bounds & preserved by SetOrder
+	lc := New()
+	lc.LoadConstant(5, 10, 2)
+	if lc.GetStep() != 0 {
+		t.Errorf("LoadConstant with reversed bounds gave negative/nonzero step: %v", lc.GetStep())
+	}
+	lc.LoadConstant(5, 2, 10)
+	lc.SetOrder(0)
+	if !almostEqual(lc.GetXmax(), 10) || !almostEqual(lc.GetStep(), 8) {
+		t.Errorf("SetOrder clobbered LoadConstant bounds: xmax=%v step=%v", lc.GetXmax(), lc.GetStep())
+	}
+
+	// 6. NormaliseIndices overflow guard and nextIndex wraparound
+	wrap := New()
+	wrap.AddPoint(0, 0, 0)
+	wrap.AddPoint(1, 1, 0)
+	wrap.indices[0] = 0
+	wrap.indices[1] = math.MaxUint32
+	wrap.nextIndex = 0
+	minIdx, maxIdx := wrap.NormaliseIndices()
+	if minIdx != 1 || maxIdx != 2 || wrap.nextIndex != 3 {
+		t.Errorf("NormaliseIndices overflow guard failed: min=%d max=%d next=%d", minIdx, maxIdx, wrap.nextIndex)
+	}
+	wrap.nextIndex = 0
+	wrap.AddPoint(2, 2, 0)
+	if wrap.nextIndex == 0 || wrap.indices[2] == 0 {
+		t.Errorf("allocIndex failed to prevent wraparound: next=%d idx=%d", wrap.nextIndex, wrap.indices[2])
+	}
+
+	// 7. Merge into empty preserves receiver settings & produces unique indices
+	dst := New()
+	dst.SetOrder(0)
+	dst.SetTrapolation(TrapolationNearest)
+	dst.SetSize(2)
+	src := New()
+	src.AddPoint(0, 10, 1)
+	src.AddPoint(1, 20, 2)
+	src.AddPoint(2, 30, 3)
+	dst.Merge(src)
+	if dst.Order != 0 || dst.Trapolation != TrapolationNearest || dst.Size != 2 {
+		t.Error("Merge into empty overwrote receiver config")
+	}
+	if dst.GetNdots() != 2 {
+		t.Errorf("Merge ignored Size=2, got %d", dst.GetNdots())
+	}
+
+	// Duplicate indices check on Merge into non-empty
+	m1 := New()
+	m1.AddPoint(0, 0, 0)
+	m1.AddPoint(2, 2, 0)
+	m2 := New()
+	m2.AddPoint(1, 1, 0)
+	m2.AddPoint(3, 3, 0)
+	m1.Merge(m2)
+	seen := make(map[uint32]bool)
+	for _, id := range m1.indices {
+		if seen[id] {
+			t.Errorf("Merge produced duplicate index %d in %v", id, m1.indices)
+		}
+		seen[id] = true
+	}
+
+	// 8. Multiply respects Size & matches direct evaluation across modes
+	mul1 := New()
+	mul1.SetTrapolation(TrapolationCosine)
+	mul1.AddPoint(0, 1, 0)
+	mul1.AddPoint(2, 3, 0)
+	mul1.AddPoint(4, 2, 0)
+	mul2 := New()
+	mul2.SetTrapolation(TrapolationLinear)
+	mul2.AddPoint(-1, 2, 0)
+	mul2.AddPoint(1, 4, 0)
+	mul2.AddPoint(3, 1, 0)
+	mul2.AddPoint(5, 5, 0)
+	ref1 := New()
+	ref1.Assign(mul1)
+	mul1.Multiply(mul2)
+	for _, x := range mul1.X {
+		expected := ref1.F(x) * mul2.F(x)
+		if !almostEqual(mul1.F(x), expected) {
+			t.Errorf("Multiply mismatch at x=%v: got %v, want %v", x, mul1.F(x), expected)
+		}
+	}
+	mul1.SetSize(4)
+	mul1.Multiply(mul2)
+	if mul1.GetNdots() != 4 {
+		t.Errorf("Multiply ignored Size=4, got %d", mul1.GetNdots())
+	}
+
+	// 9. Derivative with duplicate X produces no NaN/Inf
+	dup := New()
+	dup.X = []float64{1, 1, 2}
+	dup.Y = []float64{10, 20, 30}
+	dup.epoch = []uint32{0, 0, 0}
+	dup.indices = []uint32{1, 2, 3}
+	dup.Derivative()
+	for i, y := range dup.Y {
+		if math.IsNaN(y) || math.IsInf(y, 0) {
+			t.Errorf("Derivative with duplicate X produced invalid Y[%d]=%v", i, y)
+		}
+	}
+
+	// 10. Integral on single point sets Y[0] = 0
+	single := New()
+	single.AddPoint(3, 42, 0)
+	single.Integral()
+	if single.Y[0] != 0 {
+		t.Errorf("Integral on single point gave Y[0]=%v, want 0", single.Y[0])
+	}
+
+	// 11. DrawPS does not mutate indices/nextIndex and avoids NaN on single point
+	psFunc := New()
+	psFunc.AddPoint(5, 5, 0)
+	psFunc.indices[0] = 42
+	psFunc.nextIndex = 99
+	tmp, err := os.CreateTemp("", "test_reg_ps_*.ps")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.Remove(tmp.Name())
+	tmp.Close()
+	if err := psFunc.DrawPS(tmp.Name()); err != nil {
+		t.Fatalf("DrawPS failed: %v", err)
+	}
+	if psFunc.indices[0] != 42 || psFunc.nextIndex != 99 {
+		t.Errorf("DrawPS mutated indices/nextIndex: idx=%d next=%d", psFunc.indices[0], psFunc.nextIndex)
+	}
+	data, err := os.ReadFile(tmp.Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if contains := string(data); len(contains) == 0 || (func() bool {
+		for i := 0; i+3 <= len(contains); i++ {
+			if contains[i:i+3] == "NaN" {
+				return true
+			}
+		}
+		return false
+	})() {
+		t.Error("DrawPS on single point emitted NaN or empty output")
+	}
+
+	// 12. Integrate with very small intervals doesn't overflow to NaN
+	tiny := New()
+	tiny.AddPoint(0, 1, 0)
+	tiny.AddPoint(1e-200, 1, 0)
+	tiny.AddPoint(2e-200, 1, 0)
+	if math.IsNaN(tiny.Integrate()) {
+		t.Error("Integrate with tiny step sizes produced NaN")
+	}
+
+	// 13. Huge finite values in enforceSizeLimit don't overflow midpoint to Inf
+	huge := New()
+	huge.SetSize(2)
+	huge.AddPoint(-1e308, -1e308, 0)
+	huge.AddPoint(0.5e308, 0.5e308, 0)
+	huge.AddPoint(1e308, 1e308, 0)
+	for i, x := range huge.X {
+		if math.IsInf(x, 0) || math.IsNaN(x) {
+			t.Errorf("enforceSizeLimit overflowed X[%d]=%v", i, x)
+		}
+	}
+}
+
 func BenchmarkAddPointSequential(b *testing.B) {
 	b.ReportAllocs()
 	for i := 0; i < b.N; i++ {

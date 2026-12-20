@@ -552,6 +552,185 @@ void test_size_limit() {
     TEST_CHECK(f.GetNdots() == 4);
 }
 
+void test_regression_fixes() {
+    // 1. branchless_lower_bound empty guard
+    TEST_CHECK(TabulatedFunction::branchless_lower_bound(nullptr, 0, 1.0) == 0);
+
+    // 2. NaN guards
+    TabulatedFunction f;
+    f.AddPoint(1, 10, 0);
+    f.AddPoint(2, 20, 0);
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    TEST_CHECK(std::isnan(f.AddPoint(nan, 99, 0)));
+    TEST_CHECK(f.GetNdots() == 2);
+    TEST_CHECK(std::isnan(f.F(nan)));
+    TEST_CHECK(std::isnan(f.Trapolate(nan, Trapolation::Linear)));
+    TEST_CHECK(!f.canInsertPoint(nan));
+
+    // FromDump filters NaN X (prevents UB in std::ranges::sort)
+    Dump badDump{
+        .order = 1,
+        .trapolation = Trapolation::Linear,
+        .x = {3.0, nan, 1.0, 2.0},
+        .y = {30.0, 99.0, 10.0, 20.0},
+        .epoch = {0, 0, 0, 0},
+    };
+    TabulatedFunction fromBad;
+    fromBad.FromDump(badDump);
+    TEST_CHECK(fromBad.GetNdots() == 3);
+    TEST_CHECK(almostEqual(fromBad.X[0], 1.0) && almostEqual(fromBad.X[2], 3.0));
+
+    // 3. SetOrder / SetTrapolation / SetSize do not invalidate cache
+    (void)f.GetXmin();
+    TEST_CHECK(!f.changed);
+    f.SetOrder(0);
+    f.SetTrapolation(Trapolation::Nearest);
+    f.SetSize(10);
+    TEST_CHECK(!f.changed);
+    f.SetOrder(1);
+    f.SetTrapolation(Trapolation::Linear);
+    f.SetSize(0);
+
+    // 4. Assign preserves changed=false and handles self-assignment without UB
+    TabulatedFunction dest;
+    dest.Assign(f);
+    TEST_CHECK(!dest.changed);
+    dest.Assign(dest);
+    TEST_CHECK(dest.GetNdots() == 2);
+
+    // 5. Bulk SetSize enforcement (min-heap path)
+    TabulatedFunction bulk;
+    for (double x : {0.0, 10.0, 11.0, 20.0, 20.5, 30.0}) {
+        bulk.AddPoint(x, x * 2.0, 1);
+    }
+    bulk.SetSize(3);
+    TEST_CHECK(bulk.GetNdots() == 3);
+    for (size_t i = 1; i < bulk.GetNdots(); ++i) {
+        TEST_CHECK(bulk.X[i] > bulk.X[i - 1]);
+    }
+
+    // 6. LoadConstant reversed bounds & preserved by SetOrder
+    TabulatedFunction lc;
+    lc.LoadConstant(5.0, 10.0, 2.0);
+    TEST_CHECK(lc.GetStep() == 0.0);
+    lc.LoadConstant(5.0, 2.0, 10.0);
+    lc.SetOrder(0);
+    TEST_CHECK(almostEqual(lc.GetXmax(), 10.0) && almostEqual(lc.GetStep(), 8.0));
+
+    // 7. Normalise with subnormal max value
+    TabulatedFunction sub;
+    sub.AddPoint(0.0, 0.5e-310, 0);
+    sub.AddPoint(1.0, 1.0e-310, 0);
+    sub.Normalise();
+    TEST_CHECK(almostEqual(sub.Y[0], 0.5) && almostEqual(sub.Y[1], 1.0));
+
+    // 8. NormaliseIndices overflow guard and nextIndex wraparound
+    TabulatedFunction wrap;
+    wrap.AddPoint(0, 0, 0);
+    wrap.AddPoint(1, 1, 0);
+    wrap.indices[0] = 0;
+    wrap.indices[1] = std::numeric_limits<uint32_t>::max();
+    wrap.nextIndex = 0;
+    const auto [minIdx, maxIdx] = wrap.NormaliseIndices();
+    TEST_CHECK(minIdx == 1 && maxIdx == 2 && wrap.nextIndex == 3);
+    wrap.nextIndex = 0;
+    wrap.AddPoint(2, 2, 0);
+    TEST_CHECK(wrap.nextIndex != 0 && wrap.indices[2] != 0);
+
+    // 9. Merge into empty preserves config & produces unique indices
+    TabulatedFunction dst;
+    dst.SetOrder(0);
+    dst.SetTrapolation(Trapolation::Nearest);
+    dst.SetSize(2);
+    TabulatedFunction src;
+    src.AddPoint(0, 10, 1);
+    src.AddPoint(1, 20, 2);
+    src.AddPoint(2, 30, 3);
+    dst.Merge(src);
+    TEST_CHECK(dst.Order == 0 && dst.trapolation == Trapolation::Nearest && dst.Size == 2);
+    TEST_CHECK(dst.GetNdots() == 2);
+
+    TabulatedFunction m1;
+    m1.AddPoint(0, 0, 0);
+    m1.AddPoint(2, 2, 0);
+    TabulatedFunction m2;
+    m2.AddPoint(1, 1, 0);
+    m2.AddPoint(3, 3, 0);
+    m1.Merge(m2);
+    for (size_t i = 0; i < m1.indices.size(); ++i) {
+        for (size_t j = i + 1; j < m1.indices.size(); ++j) {
+            TEST_CHECK(m1.indices[i] != m1.indices[j]);
+        }
+    }
+
+    // 10. Multiply respects Size & matches direct evaluation
+    TabulatedFunction mul1;
+    mul1.SetTrapolation(Trapolation::Cosine);
+    mul1.AddPoint(0, 1, 0);
+    mul1.AddPoint(2, 3, 0);
+    mul1.AddPoint(4, 2, 0);
+    TabulatedFunction mul2;
+    mul2.SetTrapolation(Trapolation::Linear);
+    mul2.AddPoint(-1, 2, 0);
+    mul2.AddPoint(1, 4, 0);
+    mul2.AddPoint(3, 1, 0);
+    mul2.AddPoint(5, 5, 0);
+    TabulatedFunction ref1;
+    ref1.Assign(mul1);
+    mul1.Multiply(mul2);
+    for (double x : mul1.X) {
+        TEST_CHECK(almostEqual(mul1.F(x), ref1.F(x) * mul2.F(x)));
+    }
+    mul1.SetSize(4);
+    mul1.Multiply(mul2);
+    TEST_CHECK(mul1.GetNdots() == 4);
+
+    // 11. Derivative with duplicate X produces no NaN/Inf
+    TabulatedFunction dup;
+    dup.X = {1.0, 1.0, 2.0};
+    dup.Y = {10.0, 20.0, 30.0};
+    dup.epoch = {0, 0, 0};
+    dup.indices = {1, 2, 3};
+    dup.Derivative();
+    for (double y : dup.Y) {
+        TEST_CHECK(!std::isnan(y) && !std::isinf(y));
+    }
+
+    // 12. Integral on single point sets Y[0] = 0
+    TabulatedFunction single;
+    single.AddPoint(3, 42, 0);
+    single.Integral();
+    TEST_CHECK(single.Y[0] == 0.0);
+
+    // 13. DrawPS on truly const object does not mutate indices/nextIndex
+    TabulatedFunction psMut;
+    psMut.AddPoint(5, 5, 0);
+    psMut.indices[0] = 42;
+    psMut.nextIndex = 99;
+    const TabulatedFunction& psConst = psMut;
+    const auto tmpPath = std::filesystem::temp_directory_path() / "test_reg_const_ps.ps";
+    TEST_CHECK(psConst.DrawPS(tmpPath.string()));
+    std::filesystem::remove(tmpPath);
+    TEST_CHECK(psConst.indices[0] == 42 && psConst.nextIndex == 99);
+
+    // 14. Integrate with very small steps does not overflow to NaN
+    TabulatedFunction tiny;
+    tiny.AddPoint(0.0, 1.0, 0);
+    tiny.AddPoint(1e-200, 1.0, 0);
+    tiny.AddPoint(2e-200, 1.0, 0);
+    TEST_CHECK(!std::isnan(tiny.Integrate()));
+
+    // 15. Huge finite values in enforceSizeLimit don't overflow midpoint
+    TabulatedFunction huge;
+    huge.SetSize(2);
+    huge.AddPoint(-1e308, -1e308, 0);
+    huge.AddPoint(0.5e308, 0.5e308, 0);
+    huge.AddPoint(1e308, 1e308, 0);
+    for (double x : huge.X) {
+        TEST_CHECK(std::isfinite(x));
+    }
+}
+
 int main() {
     const std::vector<std::pair<std::string, void (*)()>> tests = {
         {"test_new", test_new},
@@ -586,6 +765,7 @@ int main() {
         {"test_multiply_and_merge", test_multiply_and_merge},
         {"test_add_point_arbitrary", test_add_point_arbitrary},
         {"test_size_limit", test_size_limit},
+        {"test_regression_fixes", test_regression_fixes},
     };
 
     int failed = 0;
